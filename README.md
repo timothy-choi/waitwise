@@ -215,7 +215,30 @@ python -m pip install -r requirements-dev.txt
 python -m pytest tests/unit -q
 ```
 
-`requirements-dev.txt` includes the runtime packages plus pytest. The unit tests cover opening-hour and weather cleaning, forecast rules, both wait validators, and the JSON handlers. They use fixed timestamps and replace the database calls inside the handlers. They do not start PostgreSQL, RabbitMQ, or the live Overpass and Open-Meteo clients. A full integration suite is a later milestone.
+`requirements-dev.txt` includes the runtime packages plus pytest. The unit tests cover opening-hour and weather cleaning, forecast rules, both wait validators, the JSON handlers, and the in-memory event broker. They use fixed timestamps and do not start PostgreSQL, RabbitMQ, or the live Overpass and Open-Meteo clients.
+
+## Integration tests
+
+The integration suite accepts only the local Compose database:
+
+```text
+postgresql+psycopg://waitwise:waitwise@127.0.0.1:55433/waitwise_test
+```
+
+Set that value as `TEST_DATABASE_URL`. The suite checks the host, port, and database name before it connects, and it never reads `DATABASE_URL` as a fallback. It refuses a missing or malformed URL, the development database, a different host or port, another database whose name contains `test`, and query options that change the connection target. A GitHub Actions database target is a later milestone.
+
+Start only the test database, then run both suites from the repository root:
+
+```bash
+source .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+docker compose up -d --wait postgres-test
+python -m pytest tests/unit -q
+TEST_DATABASE_URL=postgresql+psycopg://waitwise:waitwise@127.0.0.1:55433/waitwise_test \
+  python -m pytest tests/integration -q
+```
+
+`postgres-test` listens on port 55433 and stores its data in the `waitwise-postgres-test` volume, not the development volume. The suite applies the Alembic migrations to that database and clears its tables before each test. Provider responses come from `PlacesClientMock` and `WeatherClientMock`. `InMemoryBrokerFake` records published events. Neither suite calls Overpass, Open-Meteo, or RabbitMQ.
 
 ## Production release on Heroku
 

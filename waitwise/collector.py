@@ -20,12 +20,12 @@ from waitwise.providers.places import (
     ATTRIBUTION as PLACE_ATTRIBUTION,
     CURATED_PLACES,
     PROVIDER as PLACE_PROVIDER,
-    fetch_elements,
     normalize_element,
 )
 from waitwise.providers.places import NormalizedPlace
+from waitwise.providers.clients import PlacesClient, WeatherClient
 from waitwise.providers.weather import ATTRIBUTION as WEATHER_ATTRIBUTION
-from waitwise.providers.weather import NormalizedWeather, fetch_current_weather
+from waitwise.providers.weather import NormalizedWeather
 
 
 def assign_opening_hours(place: Place, *, status: str, hours: dict | None) -> str:
@@ -116,8 +116,12 @@ def upsert_weather_observation(session, place_id: int, reading: NormalizedWeathe
     return "existing"
 
 
-def run_collection() -> int:
-    """Refresh curated places and weather. Returns 0 only when every step works."""
+def run_collection(places_client=None, weather_client=None) -> int:
+    """Refresh curated places and weather. Returns 0 only when every step works.
+
+    The clients default to the live Overpass and Open-Meteo clients. Tests pass
+    substitutes here; the command-line entry point does not.
+    """
     from waitwise import create_app
 
     try:
@@ -128,14 +132,17 @@ def run_collection() -> int:
         return 1
 
     with app.app_context():
-        return _collect()
+        return _collect(
+            places_client or PlacesClient(),
+            weather_client or WeatherClient(),
+        )
 
 
 def main() -> int:
     return run_collection()
 
 
-def _collect() -> int:
+def _collect(places_client, weather_client) -> int:
     print("WaitWise collector")
     print(f"Started at {_utcnow().isoformat()}")
     print(f"Places: {PLACE_ATTRIBUTION} via {PLACE_PROVIDER}")
@@ -151,7 +158,7 @@ def _collect() -> int:
         return 1
 
     try:
-        elements, endpoint, endpoint_failures = fetch_elements(CURATED_PLACES)
+        elements, endpoint, endpoint_failures = places_client.fetch_elements(CURATED_PLACES)
     except ProviderError as exc:
         print(f"FAIL places: {exc}")
         print("Previously saved places and weather were left unchanged.")
@@ -197,7 +204,7 @@ def _collect() -> int:
     weather_existing = 0
     for place_id, record in saved:
         try:
-            reading = fetch_current_weather(record.latitude, record.longitude)
+            reading = weather_client.fetch_current_weather(record.latitude, record.longitude)
             try:
                 outcome = upsert_weather_observation(db.session, place_id, reading)
                 db.session.commit()

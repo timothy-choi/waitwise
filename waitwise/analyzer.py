@@ -28,8 +28,9 @@ def main() -> int:
         return run_analyzer()
 
 
-def run_analyzer() -> int:
-    generated_at = datetime.now(timezone.utc)
+def run_analyzer(now: datetime | None = None) -> int:
+    """Replace each place's forecast. The clock defaults to the current UTC time."""
+    generated_at = now or datetime.now(timezone.utc)
     print("WaitWise analyzer")
     print(f"generated_at: {generated_at.isoformat()}")
     places = db.session.scalars(select(Place).order_by(Place.id.asc())).all()
