@@ -205,12 +205,112 @@ docker compose up -d --wait
 
 `flask --app waitwise run --debug` reloads code on file changes and still uses this database.
 
+## Unit tests
+
+Install the development dependencies, then run the unit suite from the repository root:
+
+```bash
+source .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+python -m pytest tests/unit -q
+```
+
+`requirements-dev.txt` includes the runtime packages plus pytest. The unit tests cover opening-hour and weather cleaning, forecast rules, both wait validators, and the JSON handlers. They use fixed timestamps and replace the database calls inside the handlers. They do not start PostgreSQL, RabbitMQ, or the live Overpass and Open-Meteo clients. A full integration suite is a later milestone.
+
+## Production release on Heroku
+
+`.python-version` selects Python 3.13, the same major version used locally. Heroku installs the current supported 3.13 patch when the app is built. `requirements.txt` is the runtime set, including Gunicorn. The `Procfile` web process binds to Heroku's `PORT`:
+
+```text
+web: gunicorn "waitwise:create_app()" --bind 0.0.0.0:$PORT
+release: alembic upgrade head
+```
+
+The release process applies Alembic migrations before the new web process starts. Do not create the Heroku app or the database until the reviewed commit is ready. The Essential-0 Postgres plan is a paid add-on. This repository does not contain a production `DATABASE_URL`.
+
+Use your own app name in place of `YOUR-APP-NAME`. The Heroku CLI must already be logged in.
+
+```bash
+heroku create YOUR-APP-NAME
+heroku addons:create heroku-postgresql:essential-0 -a YOUR-APP-NAME -- --version=16
+heroku pg:wait -a YOUR-APP-NAME
+git push heroku <reviewed-commit>:main
+```
+
+Push the reviewed commit, not an uncommitted working tree. Heroku Postgres sets `DATABASE_URL` to a `postgres://` URL. The app rewrites that to `postgresql+psycopg://` at startup. Leave that value in the Heroku config, and do not copy it into Git.
+
+After the release migration finishes, load the fictional demo data and run the two worker commands as separate one-off processes:
+
+```bash
+heroku run -a YOUR-APP-NAME flask --app waitwise seed
+heroku run -a YOUR-APP-NAME python -m waitwise.collector
+heroku run -a YOUR-APP-NAME python -m waitwise.analyzer
+```
+
+The web dyno stays available while those commands run. On an empty database the seed's first place is Harbor & Rye at id 1.
+
+### Scheduled collector and analyzer
+
+Add Heroku Scheduler and create two separate jobs. Scheduler is not part of the web process.
+
+```bash
+heroku addons:create scheduler:standard -a YOUR-APP-NAME
+heroku addons:open scheduler -a YOUR-APP-NAME
+```
+
+Use these commands as two jobs:
+
+```text
+python -m waitwise.collector
+python -m waitwise.analyzer
+```
+
+Run the collector on its own schedule, for example once a day. Run the analyzer on its own schedule, for example once an hour. A saved demo recommendation disappears from the page after its arrival window starts, even though the row is still in PostgreSQL. Before grading, run the analyzer once by hand so the demo windows are in the future.
+
+Get the app's Web URL from `heroku apps:info -a YOUR-APP-NAME`. Set `BASE_URL` to that URL with no trailing slash. Heroku CLI commands keep using `YOUR-APP-NAME`.
+
+```bash
+heroku apps:info -a YOUR-APP-NAME
+BASE_URL="https://the-web-url-from-apps-info"
+heroku run -a YOUR-APP-NAME python -m waitwise.analyzer
+curl -sS "$BASE_URL/api/v1/places/1"
+```
+
+`forecast.available` should be `true`, and `recommended_start` should be later than the current time. If the place page says the recommended window has already started, run the analyzer again and repeat the request.
+
+### Production smoke checks
+
+```bash
+heroku apps:info -a YOUR-APP-NAME
+BASE_URL="https://the-web-url-from-apps-info"
+curl -sS -D - "$BASE_URL/"
+curl -sS -D - "$BASE_URL/places/1"
+curl -sS -D - "$BASE_URL/api/v1/places/1"
+curl -sS -D - -H "Content-Type: application/json" \
+  -d '{"wait_minutes": 15}' \
+  "$BASE_URL/api/v1/places/1/reports"
+heroku run -a YOUR-APP-NAME python -m waitwise.collector
+heroku run -a YOUR-APP-NAME python -m waitwise.analyzer
+```
+
+The home page and place page should return HTML 200. The place JSON should return 200 and include `estimate` and `forecast`. The report request should return 201. The collector and analyzer should each print `status: ok`.
+
+Check the same Gunicorn entry point locally before deploying. This uses the development database and does not create a Heroku app:
+
+```bash
+source .venv/bin/activate
+set -a
+source .env
+set +a
+gunicorn "waitwise:create_app()" --bind 127.0.0.1:8000
+```
+
 ## Data stored for later milestones
 
 Places store an IANA time zone, optional opening hours, optional provider metadata, and a demo flag. Collector rows also store `provider`, `provider_id`, `latitude`, and `longitude`. Wait reports store the wait in minutes, timezone-aware `observed_at` and `received_at` timestamps, and a source of `seed` or `crowd`. Weather rows store the provider name `open-meteo`, the observation time, the time the row was received, temperature, precipitation, a weather code, and wind speed. Forecast rows store one current result per place: `generated_at`, whether it is available, the recommended UTC window, predicted minutes, sample count, `same_weekday` or `fallback`, the supporting slot predictions, and `uses_demo_data`. The database checks that a wait is from 0 through 240 minutes, enforces place foreign keys, and indexes reports by place and observation time. Weather rows are unique for a place, provider, and observation time. Forecast rows are unique per place. Schema changes go through Alembic rather than being created at app startup.
 
 ## Design notes
 
-PostgreSQL is the shared store for the web process, the collector, and the analyzer, which run as separate processes. Reports have to outlive a Flask restart, and the same rows need timezone-aware timestamps and a real constraint on wait minutes. Alembic applies that schema to an empty database, and later revisions upgrade a database that already has reports, so local Docker and a later production database follow the same migrations instead of a one-off `create_all`. The analyzer writes the forecast before a request arrives, so the place page and the API read one saved recommendation instead of recalculating it.
+PostgreSQL is the shared store for the web process, the collector, and the analyzer, which run as separate processes. Reports have to outlive a Flask restart, and the same rows need timezone-aware timestamps and a real constraint on wait minutes. Alembic applies that schema to an empty database, and later revisions upgrade a database that already has reports, so local Docker and a later production database follow the same migrations instead of a one-off `create_all`. The analyzer writes the forecast before a request arrives, so the place page and the API read one saved recommendation instead of recalculating it. The unit tests exercise those rules without a database. On Heroku, the release command applies the same Alembic chain before the Gunicorn web process starts, and the collector and analyzer remain separate one-off commands.
 
 The API reuses the HTML search and the one-hour median. JSON reports require an actual integer, while the HTML form still accepts the same digits typed into a text field. The collector keeps fictional seed rows separate by writing only places with an OpenStreetMap provider id, and it refuses to replace a parsed opening-hours week with an unknown or unsupported value.
