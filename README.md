@@ -163,7 +163,7 @@ flask --app waitwise run
 curl -sS "http://127.0.0.1:5001/api/v1/places/1"
 ```
 
-The HTML page shows the recommended arrival in the place's local time zone, the predicted wait, and the sample count. A demo recommendation says it is based on fictional demo data. The API `forecast` object uses the same saved row. Its timestamps are UTC ISO 8601, matching `generated_at`, `recommended_start`, and `recommended_end` in PostgreSQL.
+The HTML page shows the recommended arrival in the place's local time zone, the predicted wait, and the sample count. An ordinary window puts the time-zone abbreviation on the end time. When the two ends use different abbreviations, such as a fall-back hour, both ends show their abbreviation. A window that crosses midnight shows the date on both ends. A demo recommendation says it is based on fictional demo data. The API `forecast` object uses the same saved row. Its timestamps are UTC ISO 8601, matching `generated_at`, `recommended_start`, and `recommended_end` in PostgreSQL.
 
 Inspect that row:
 
@@ -174,7 +174,7 @@ docker compose exec postgres psql -U waitwise -d waitwise -c \
 
 Rules the analyzer uses:
 
-- Look at arrival slots for the next 24 hours. Each slot is 30 minutes, aligned to the place's local `:00` or `:30`. Boundaries are stored in UTC. `24:00` is the end of the local day. A daylight-saving gap is not turned into a slot; a repeated fall-back hour keeps both UTC instants.
+- Look at arrival slots that fit entirely in the next 24 hours. Each slot is 30 minutes of elapsed time, aligned to the place's local `:00` or `:30`. The start is after now, and the end is at or before 24 hours from now. Boundaries are stored in UTC. `24:00` is the end of the local day. A daylight-saving gap is not turned into a slot; a repeated fall-back hour keeps both UTC instants.
 - Keep a slot only when it has not started and every minute of it is inside known opening hours. An empty day list means closed. Unknown hours (`opening_hours` null) save reason `unknown_hours`.
 - Estimate a slot with the median wait from the same local weekday and half-hour. Half-hours are `[HH:00, HH:30)` and `[HH:30, HH+1:00)`. The minimum is 2 observations. Below that, use the same half-hour across Monday–Friday, or across Saturday and Sunday. If that fallback also has fewer than 2 observations, skip the slot.
 - Recommend the earliest supported slot among those tied for the lowest median. The row stores that wait, the sample count, and `same_weekday` or `fallback`.

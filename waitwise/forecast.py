@@ -2,7 +2,8 @@
 
 The next 24 hours are split into 30-minute arrival slots. Slot boundaries use
 the place's IANA time zone and are stored in UTC. A slot is eligible only when
-it has not started and every minute of it falls inside known opening hours.
+it starts after now, ends by 24 hours from now, and every minute of it falls
+inside known opening hours.
 An empty day is closed. Unknown hours produce no recommendation.
 
 Each eligible slot uses the median wait of historical observations in the same
@@ -127,17 +128,19 @@ def build_forecast(
 
 
 def future_slots(now: datetime, zone: ZoneInfo) -> list[tuple[datetime, datetime]]:
-    """UTC bounds of 30-minute slots whose start is inside the next 24 hours.
+    """UTC bounds of 30-minute slots that lie entirely inside the next 24 hours.
 
-    Wall times that do not exist, such as a spring-forward gap, are omitted.
-    Both UTC instants are kept when a fall-back hour repeats.
+    The start is strictly after now and the end is at or before now + 24 hours.
+    Each slot lasts 30 minutes of elapsed time. Wall times that do not exist,
+    such as a spring-forward gap, are omitted. Both UTC instants are kept when
+    a fall-back hour repeats.
     """
     now_utc = as_utc(now)
     horizon = now_utc + timedelta(hours=24)
     local_now = now_utc.astimezone(zone)
     first_day = local_now.date() - timedelta(days=1)
     last_day = local_now.date() + timedelta(days=2)
-    starts: list[datetime] = []
+    slots: list[tuple[datetime, datetime]] = []
     day = first_day
     while day <= last_day:
         for hour in range(24):
@@ -147,11 +150,11 @@ def future_slots(now: datetime, zone: ZoneInfo) -> list[tuple[datetime, datetime
                     if instant is None:
                         continue
                     start = as_utc(instant)
-                    if now_utc < start <= horizon:
-                        starts.append(start)
+                    end = start + timedelta(minutes=30)
+                    if now_utc < start and end <= horizon:
+                        slots.append((start, end))
         day += timedelta(days=1)
-    unique = sorted(set(starts))
-    return [(start, start + timedelta(minutes=30)) for start in unique]
+    return sorted(set(slots))
 
 
 def local_half_hour(day: date, hour: int, minute: int, zone: ZoneInfo, fold: int) -> datetime | None:
@@ -280,13 +283,28 @@ def _view(
 
 
 def format_window(start: datetime, end: datetime, time_zone: str) -> str:
+    """Local arrival window.
+
+    An ordinary window puts the time-zone abbreviation on the end. Both ends
+    show their abbreviation when those abbreviations differ, such as a
+    fall-back hour. A window that crosses midnight shows the date on both ends.
+    """
     zone = ZoneInfo(time_zone)
     local_start = as_utc(start).astimezone(zone)
     local_end = as_utc(end).astimezone(zone)
-    start_text = local_start.strftime("%a, %b %d, %I:%M %p")
-    if local_start.date() == local_end.date():
+    same_day = local_start.date() == local_end.date()
+    same_zone = local_start.strftime("%Z") == local_end.strftime("%Z")
+    if same_day and same_zone:
+        start_text = local_start.strftime("%a, %b %d, %I:%M %p")
         end_text = local_end.strftime("%I:%M %p %Z")
+    elif same_day:
+        start_text = local_start.strftime("%a, %b %d, %I:%M %p %Z")
+        end_text = local_end.strftime("%I:%M %p %Z")
+    elif same_zone:
+        start_text = local_start.strftime("%a, %b %d, %I:%M %p")
+        end_text = local_end.strftime("%a, %b %d, %I:%M %p %Z")
     else:
+        start_text = local_start.strftime("%a, %b %d, %I:%M %p %Z")
         end_text = local_end.strftime("%a, %b %d, %I:%M %p %Z")
     return f"{start_text}–{end_text}"
 
