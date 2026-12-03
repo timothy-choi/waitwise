@@ -22,11 +22,13 @@ def create_app() -> Flask:
     app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
     app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"pool_pre_ping": True}
 
+    from waitwise.api import api
     from waitwise.models import db
     from waitwise.web import bp
 
     db.init_app(app)
     app.register_blueprint(bp)
+    app.register_blueprint(api)
     _register_commands(app)
     return app
 

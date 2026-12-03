@@ -38,3 +38,32 @@ def parse_wait_minutes(raw: object) -> WaitMinutesParse:
         return WaitMinutesParse(error="Enter a wait from 0 through 240 minutes.")
 
     return WaitMinutesParse(minutes=minutes)
+
+
+def parse_json_wait_minutes(raw: object) -> WaitMinutesParse:
+    """Accept a JSON integer from 0 through 240.
+
+    Missing values, booleans, strings, and decimals are rejected. A real integer
+    uses the same range check as the HTML form.
+    """
+    if raw is None:
+        return WaitMinutesParse(error="wait_minutes is required.")
+    if isinstance(raw, bool):
+        return WaitMinutesParse(
+            error="wait_minutes must be an integer from 0 through 240, not a boolean."
+        )
+    if isinstance(raw, str):
+        return WaitMinutesParse(
+            error="wait_minutes must be an integer from 0 through 240, not a string."
+        )
+    if isinstance(raw, float):
+        return WaitMinutesParse(
+            error="wait_minutes must be an integer from 0 through 240, not a decimal."
+        )
+    if not isinstance(raw, int):
+        return WaitMinutesParse(error="wait_minutes must be an integer from 0 through 240.")
+
+    parsed = parse_wait_minutes(raw)
+    if not parsed.ok:
+        return WaitMinutesParse(error="wait_minutes must be an integer from 0 through 240.")
+    return parsed

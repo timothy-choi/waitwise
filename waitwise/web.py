@@ -59,6 +59,14 @@ def contains_pattern(term: str) -> str:
     return f"%{escaped}%"
 
 
+def places_matching(term: str) -> list[Place]:
+    """Case-insensitive literal name search. An empty term returns every place."""
+    statement = select(Place).order_by(Place.name.asc())
+    if term:
+        statement = statement.where(Place.name.ilike(contains_pattern(term), escape="\\"))
+    return db.session.scalars(statement).all()
+
+
 def opening_hour_lines(opening_hours: dict | None) -> list[str]:
     if not opening_hours:
         return []
@@ -84,30 +92,41 @@ def current_estimate(place: Place, now: datetime) -> dict:
         )
     ).all()
     if not reports:
-        return {"available": False, "sample_count": 0}
+        return {
+            "available": False,
+            "minutes": None,
+            "sample_count": 0,
+            "latest_observed_at": None,
+        }
 
     waits = [report.wait_minutes for report in reports]
     latest = max(_as_utc(report.observed_at) for report in reports)
     count = len(reports)
+    median = median_minutes(waits)
     noun = "report" if count == 1 else "reports"
     return {
         "available": True,
-        "median_label": format_minutes(median_minutes(waits)),
+        "minutes": int(median) if median.is_integer() else median,
+        "median_label": format_minutes(median),
         "sample_count": count,
         "summary": f"Median of {count} {noun} observed in the last hour.",
+        "latest_observed_at": latest,
         "latest_label": format_local(latest, place.time_zone),
     }
 
 
-def recent_report_rows(place: Place) -> list[dict]:
-    reports = db.session.scalars(
+def recent_reports(place: Place) -> list[WaitReport]:
+    return db.session.scalars(
         select(WaitReport)
         .where(WaitReport.place_id == place.id)
         .order_by(WaitReport.observed_at.desc(), WaitReport.id.desc())
         .limit(RECENT_REPORT_LIMIT)
     ).all()
+
+
+def recent_report_rows(place: Place) -> list[dict]:
     rows = []
-    for report in reports:
+    for report in recent_reports(place):
         rows.append(
             {
                 "wait_minutes": report.wait_minutes,
@@ -140,13 +159,24 @@ def find_place(place_id: int) -> Place:
     return place
 
 
+def save_crowd_report(place: Place, minutes: int, now: datetime) -> WaitReport:
+    """Store one crowd report with server-generated UTC timestamps."""
+    report = WaitReport(
+        place_id=place.id,
+        wait_minutes=minutes,
+        observed_at=now,
+        received_at=now,
+        source="crowd",
+    )
+    db.session.add(report)
+    db.session.commit()
+    return report
+
+
 @bp.get("/")
 def index():
     term = request.args.get("q", "").strip()
-    statement = select(Place).order_by(Place.name.asc())
-    if term:
-        statement = statement.where(Place.name.ilike(contains_pattern(term), escape="\\"))
-    places = db.session.scalars(statement).all()
+    places = places_matching(term)
     return render_template("index.html", places=places, q=term)
 
 
@@ -163,17 +193,7 @@ def create_report(place_id: int):
     if not parsed.ok:
         return render_place(place, error=parsed.error, entered="" if raw is None else str(raw), status=400)
 
-    now = _utcnow()
-    db.session.add(
-        WaitReport(
-            place_id=place.id,
-            wait_minutes=parsed.minutes,
-            observed_at=now,
-            received_at=now,
-            source="crowd",
-        )
-    )
-    db.session.commit()
+    save_crowd_report(place, parsed.minutes, _utcnow())
     return redirect(url_for("web.place_detail", place_id=place.id))
 
 
