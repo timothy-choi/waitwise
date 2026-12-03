@@ -5,6 +5,7 @@ from datetime import datetime
 from flask import Blueprint, jsonify, request
 from werkzeug.exceptions import BadRequest
 
+from waitwise.forecast import forecast_view
 from waitwise.models import Place, WaitReport, db
 from waitwise.validation import parse_json_wait_minutes
 from waitwise.web import (
@@ -61,9 +62,26 @@ def place_detail_payload(place: Place, now: datetime) -> dict:
             "opening_hours": place.opening_hours,
             "estimate": estimate_payload(place, now),
             "reports": [report_payload(report) for report in recent_reports(place)],
+            "forecast": forecast_payload(place, now),
         }
     )
     return payload
+
+
+def forecast_payload(place: Place, now: datetime) -> dict:
+    forecast = forecast_view(place, now)
+    return {
+        "available": forecast["available"],
+        "generated_at": isoformat_utc(forecast["generated_at"]),
+        "recommended_start": isoformat_utc(forecast["recommended_start"]),
+        "recommended_end": isoformat_utc(forecast["recommended_end"]),
+        "minutes": forecast["minutes"],
+        "sample_count": forecast["sample_count"],
+        "bucket": forecast["bucket"],
+        "uses_demo_data": forecast["uses_demo_data"],
+        "reason": forecast["reason"],
+        "slots": forecast["slots"],
+    }
 
 
 def isoformat_utc(value: datetime | None) -> str | None:

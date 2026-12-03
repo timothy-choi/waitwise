@@ -140,6 +140,13 @@ summary:focus-visible {
   border-radius: 10px;
 }
 .estimate-value { margin: 0.2rem 0; font-size: 1.7rem; font-weight: 700; }
+.forecast {
+  margin: 1.25rem 0;
+  padding: 0.9rem 1rem;
+  background: #eef3f8;
+  border-radius: 10px;
+}
+.forecast .estimate-value { font-size: 1.25rem; }
 
 .report-form,
 .hours { margin-top: 1.4rem; }

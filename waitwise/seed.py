@@ -1,7 +1,8 @@
 """Idempotent fictional places and wait reports for the local demo.
 
 Running the command again updates the same seed rows instead of inserting new
-ones. Reports with source "crowd" are never changed.
+ones. Reports with source "crowd" are never changed. Two weeks of history give
+each weekday half-hour two observations, which is the forecast minimum.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -12,7 +13,7 @@ from sqlalchemy import func, select
 from waitwise.models import Place, WaitReport, db
 
 DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
-HISTORY_DAYS = 7
+HISTORY_DAYS = 14
 
 
 def weekly_hours(span, *, closed=(), replacements=None):
