@@ -282,7 +282,7 @@ def category_from_tags(tags: dict) -> str | None:
     if isinstance(amenity, str) and amenity in AMENITY_CATEGORIES:
         return AMENITY_CATEGORIES[amenity]
     office = tags.get("office")
-    if office in {"government", "government_office"}:
+    if isinstance(office, str) and office in {"government", "government_office"}:
         return "Government office"
     return None
 
