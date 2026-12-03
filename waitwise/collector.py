@@ -1,0 +1,265 @@
+"""One-shot collector for place hours and current weather.
+
+Run it as its own process, with Flask stopped:
+
+    python -m waitwise.collector
+
+It reads DATABASE_URL, refreshes a curated set of OpenStreetMap places, and
+stores one current Open-Meteo observation per place. A later milestone can
+call run_collection() from a scheduler. Fictional seed places are not updated.
+"""
+
+from datetime import datetime, timezone
+
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+
+from waitwise.models import Place, WeatherObservation, db
+from waitwise.providers.http import ProviderError
+from waitwise.providers.places import (
+    ATTRIBUTION as PLACE_ATTRIBUTION,
+    CURATED_PLACES,
+    PROVIDER as PLACE_PROVIDER,
+    fetch_elements,
+    normalize_element,
+)
+from waitwise.providers.places import NormalizedPlace
+from waitwise.providers.weather import ATTRIBUTION as WEATHER_ATTRIBUTION
+from waitwise.providers.weather import NormalizedWeather, fetch_current_weather
+
+
+def assign_opening_hours(place: Place, *, status: str, hours: dict | None) -> str:
+    """Store a parsed week, or keep the last valid value.
+
+    An empty list means that day is closed. Null opening_hours means unknown.
+    Unsupported and unknown refreshes do not replace a previously parsed week.
+    """
+    if status == "ok" and isinstance(hours, dict):
+        place.opening_hours = hours
+        return "hours parsed"
+    if place.opening_hours is not None:
+        return f"hours {status}; kept the last valid opening hours"
+    return f"hours {status}; opening hours left unknown"
+
+
+def upsert_place(session, record: NormalizedPlace) -> tuple[int, str]:
+    """Insert or update one provider place. Does not commit."""
+    place = session.scalar(
+        select(Place).where(
+            Place.provider == record.provider,
+            Place.provider_id == record.provider_id,
+        )
+    )
+    created = place is None
+    if place is None:
+        place = Place(slug=record.slug, created_at=_utcnow(), is_demo=False)
+        session.add(place)
+    if place.is_demo:
+        raise ValueError(f"{record.provider_id} matches a fictional demo place")
+
+    place.slug = record.slug
+    place.name = record.name
+    place.category = record.category
+    place.time_zone = record.time_zone
+    place.latitude = record.latitude
+    place.longitude = record.longitude
+    place.provider = record.provider
+    place.provider_id = record.provider_id
+    place.is_demo = False
+    hours_note = assign_opening_hours(
+        place,
+        status=record.hours_status,
+        hours=record.opening_hours,
+    )
+    metadata = dict(record.metadata)
+    metadata["opening_hours_applied"] = record.hours_status == "ok"
+    place.provider_metadata = metadata
+    session.flush()
+    verb = "inserted" if created else "updated"
+    return place.id, f"{verb}, {hours_note}"
+
+
+def upsert_weather_observation(session, place_id: int, reading: NormalizedWeather) -> str:
+    """Insert a new observation or refresh the existing timestamp. Does not commit.
+
+    Returns "inserted" or "existing". The unique key is place, provider, and
+    observation time, so the same reading cannot create a second row.
+    """
+    existing = session.scalar(
+        select(WeatherObservation).where(
+            WeatherObservation.place_id == place_id,
+            WeatherObservation.provider == reading.provider,
+            WeatherObservation.observed_at == reading.observed_at,
+        )
+    )
+    if existing is None:
+        session.add(
+            WeatherObservation(
+                place_id=place_id,
+                provider=reading.provider,
+                observed_at=reading.observed_at,
+                received_at=_utcnow(),
+                temperature_c=reading.temperature_c,
+                precipitation_mm=reading.precipitation_mm,
+                weather_code=reading.weather_code,
+                wind_speed_kmh=reading.wind_speed_kmh,
+            )
+        )
+        session.flush()
+        return "inserted"
+
+    existing.temperature_c = reading.temperature_c
+    existing.precipitation_mm = reading.precipitation_mm
+    existing.weather_code = reading.weather_code
+    existing.wind_speed_kmh = reading.wind_speed_kmh
+    session.flush()
+    return "existing"
+
+
+def run_collection() -> int:
+    """Refresh curated places and weather. Returns 0 only when every step works."""
+    from waitwise import create_app
+
+    try:
+        app = create_app()
+    except RuntimeError as exc:
+        print(f"FAIL setup: {_public_error(exc)}")
+        print("status: failed")
+        return 1
+
+    with app.app_context():
+        return _collect()
+
+
+def main() -> int:
+    return run_collection()
+
+
+def _collect() -> int:
+    print("WaitWise collector")
+    print(f"Started at {_utcnow().isoformat()}")
+    print(f"Places: {PLACE_ATTRIBUTION} via {PLACE_PROVIDER}")
+    print(f"Weather: {WEATHER_ATTRIBUTION}")
+
+    try:
+        db.session.execute(select(1))
+    except Exception as exc:
+        db.session.rollback()
+        print(f"FAIL database: {_public_error(exc)}")
+        print("Previously saved places and weather were left unchanged.")
+        print("status: failed")
+        return 1
+
+    try:
+        elements, endpoint, endpoint_failures = fetch_elements(CURATED_PLACES)
+    except ProviderError as exc:
+        print(f"FAIL places: {exc}")
+        print("Previously saved places and weather were left unchanged.")
+        print("status: failed")
+        return 1
+    except ValueError as exc:
+        print(f"FAIL places: {exc}")
+        print("status: failed")
+        return 1
+
+    for failure in endpoint_failures:
+        print(f"WARN Overpass endpoint failed: {failure}")
+    print(f"Overpass {endpoint} returned {len(elements)} curated element(s).")
+    failures = []
+    saved = []
+    for curated in CURATED_PLACES:
+        element = elements.get(curated.provider_id)
+        if element is None:
+            message = f"FAIL place {curated.provider_id}: not in the Overpass response"
+            failures.append(message)
+            print(message)
+            continue
+        try:
+            record = normalize_element(curated, element)
+            place_id, note = upsert_place(db.session, record)
+            db.session.commit()
+        except ValueError as exc:
+            db.session.rollback()
+            message = f"FAIL place {curated.provider_id}: {exc}"
+            failures.append(message)
+            print(message)
+            continue
+        except Exception as exc:
+            db.session.rollback()
+            message = f"FAIL place {curated.provider_id}: could not save ({_public_error(exc)})"
+            failures.append(message)
+            print(message)
+            continue
+        saved.append((place_id, record))
+        print(f"OK place {record.provider_id} {record.name} ({note})")
+
+    weather_inserted = 0
+    weather_existing = 0
+    for place_id, record in saved:
+        try:
+            reading = fetch_current_weather(record.latitude, record.longitude)
+            try:
+                outcome = upsert_weather_observation(db.session, place_id, reading)
+                db.session.commit()
+            except IntegrityError:
+                db.session.rollback()
+                existing = db.session.scalar(
+                    select(WeatherObservation.id).where(
+                        WeatherObservation.place_id == place_id,
+                        WeatherObservation.provider == reading.provider,
+                        WeatherObservation.observed_at == reading.observed_at,
+                    )
+                )
+                if existing is None:
+                    raise
+                outcome = "existing"
+        except ProviderError as exc:
+            db.session.rollback()
+            message = f"FAIL weather {record.provider_id}: {exc}"
+            failures.append(message)
+            print(message)
+            continue
+        except Exception as exc:
+            db.session.rollback()
+            message = f"FAIL weather {record.provider_id}: could not save ({_public_error(exc)})"
+            failures.append(message)
+            print(message)
+            continue
+        if outcome == "inserted":
+            weather_inserted += 1
+        else:
+            weather_existing += 1
+        print(
+            "OK weather "
+            f"{record.provider_id} observed_at={reading.observed_at.isoformat()} "
+            f"temperature_c={reading.temperature_c} ({outcome})"
+        )
+
+    print(
+        "Summary: "
+        f"{len(saved)} places saved, "
+        f"{weather_inserted} weather observations inserted, "
+        f"{weather_existing} already stored, "
+        f"{len(failures)} failed."
+    )
+    if failures:
+        print("status: failed" if not saved else "status: partial")
+        return 1
+    print("status: ok")
+    return 0
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _public_error(exc: Exception) -> str:
+    text = str(exc)
+    lowered = text.lower()
+    if "postgresql" in lowered or "password" in lowered or "database_url" in lowered:
+        return exc.__class__.__name__
+    return f"{exc.__class__.__name__}: {text}"
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

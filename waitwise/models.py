@@ -1,4 +1,4 @@
-"""PostgreSQL tables for places and the wait reports people submit."""
+"""PostgreSQL tables for places, wait reports, and weather observations."""
 
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import CheckConstraint, Index, UniqueConstraint
@@ -8,10 +8,19 @@ db = SQLAlchemy()
 
 
 class Place(db.Model):
-    """A visitable place. Demo rows are fictional and labeled in the interface."""
+    """A visitable place.
+
+    Demo rows are fictional and labeled in the interface. Collector rows set
+    provider and provider_id (for example openstreetmap and node/123) and leave
+    is_demo false. opening_hours is null when the hours are unknown. A parsed
+    week uses an empty list for a closed day.
+    """
 
     __tablename__ = "places"
-    __table_args__ = (UniqueConstraint("slug", name="uq_places_slug"),)
+    __table_args__ = (
+        UniqueConstraint("slug", name="uq_places_slug"),
+        UniqueConstraint("provider", "provider_id", name="uq_places_provider_provider_id"),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
     slug = db.Column(db.String(120), nullable=False)
@@ -21,9 +30,14 @@ class Place(db.Model):
     opening_hours = db.Column(JSONB, nullable=True)
     provider_metadata = db.Column(JSONB, nullable=True)
     is_demo = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    provider = db.Column(db.String(40), nullable=True)
+    provider_id = db.Column(db.String(80), nullable=True)
+    latitude = db.Column(db.Float, nullable=True)
+    longitude = db.Column(db.Float, nullable=True)
     created_at = db.Column(db.DateTime(timezone=True), nullable=False)
 
     reports = db.relationship("WaitReport", back_populates="place")
+    weather_observations = db.relationship("WeatherObservation", back_populates="place")
 
 
 class WaitReport(db.Model):
@@ -63,3 +77,38 @@ class WaitReport(db.Model):
     seed_key = db.Column(db.String(160), nullable=True)
 
     place = db.relationship("Place", back_populates="reports")
+
+
+class WeatherObservation(db.Model):
+    """One weather reading stored for later inspection.
+
+    provider is a stable name such as open-meteo. observed_at is the provider's
+    observation time. received_at is when this app stored the row. Both are
+    timezone-aware. The same place, provider, and observation time is one row.
+    """
+
+    __tablename__ = "weather_observations"
+    __table_args__ = (
+        UniqueConstraint(
+            "place_id",
+            "provider",
+            "observed_at",
+            name="uq_weather_observations_place_provider_observed_at",
+        ),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    place_id = db.Column(
+        db.Integer,
+        db.ForeignKey("places.id", name="fk_weather_observations_place_id_places"),
+        nullable=False,
+    )
+    provider = db.Column(db.String(40), nullable=False)
+    observed_at = db.Column(db.DateTime(timezone=True), nullable=False)
+    received_at = db.Column(db.DateTime(timezone=True), nullable=False)
+    temperature_c = db.Column(db.Float, nullable=False)
+    precipitation_mm = db.Column(db.Float, nullable=False)
+    weather_code = db.Column(db.Integer, nullable=False)
+    wind_speed_kmh = db.Column(db.Float, nullable=False)
+
+    place = db.relationship("Place", back_populates="weather_observations")

@@ -1,8 +1,8 @@
 # WaitWise
 
-WaitWise helps people decide when to visit a place. This milestone is the web application and PostgreSQL persistence: a searchable place directory, a place page with recent reports and a current wait estimate, and a form that saves an observed wait.
+WaitWise helps people decide when to visit a place. The app has a searchable place directory, a place page with recent reports and a current wait estimate, and a form that saves an observed wait. A JSON API accepts the same kind of crowd report. A separate collector stores opening hours for a few real OpenStreetMap places and the current weather at those places.
 
-Places shipped with the seed command are fictional. The place page labels them as demo data.
+Places shipped with the seed command are fictional. The place page and directory label them as demo data. Collector places are real references and are not labeled as fictional.
 
 ## Prerequisites
 
@@ -29,19 +29,70 @@ flask --app waitwise run
 
 `DATABASE_URL` in `.env` points at the local Docker database. `.env` is gitignored. `.env.example` is the tracked local example and contains no production credentials.
 
-The app reads `DATABASE_URL` from the environment. Copying `.env` and sourcing it is what configures that variable. Flask also loads `.env` when `python-dotenv` is installed, and Alembic loads the same file before it connects.
+The app reads `DATABASE_URL` from the environment. Copying `.env` and sourcing it is what configures that variable. Flask also loads `.env` when `python-dotenv` is installed, and Alembic loads the same file before it connects. The collector uses that same variable and does not need an API key.
 
 Open [http://127.0.0.1:5001/](http://127.0.0.1:5001/).
+
+## Upgrade an existing database
+
+If PostgreSQL already has the M1 schema, apply the later migration instead of recreating the database:
+
+```bash
+source .venv/bin/activate
+set -a
+source .env
+set +a
+docker compose up -d --wait
+alembic upgrade head
+alembic check
+```
+
+`alembic upgrade head` adds provider columns on `places` and creates `weather_observations`. Existing places and wait reports stay in place. `alembic check` reports whether the models still match the database.
 
 ## Routes
 
 | Method | Path | What it does |
 | --- | --- | --- |
 | GET | `/` | Lists places. Optional `q` searches names, case-insensitive. |
-| GET | `/places/<place_id>` | Shows the place, recent reports, the current wait estimate, and the report form. Unknown ids return 404. |
-| POST | `/places/<place_id>/reports` | Accepts `wait_minutes` as a whole number from 0 through 240. A valid report is stored with server-side UTC timestamps and the browser is redirected to the place page. Invalid input redisplays a field error and writes nothing. |
+| GET | `/places/<place_id>` | Shows the place, recent reports, the current wait estimate, and the report form. Unknown ids return an HTML 404. |
+| POST | `/places/<place_id>/reports` | Accepts form field `wait_minutes` as a whole number from 0 through 240. A valid report is stored with server-side UTC timestamps and the browser is redirected to the place page. Invalid input redisplays a field error and writes nothing. |
+| GET | `/api/v1/places` | JSON array of places. Optional `q` uses the same literal name search. No matches return `[]`. |
+| GET | `/api/v1/places/<place_id>` | JSON place details, recent reports, and the current wait estimate. Unknown ids return JSON `{"error": "Place not found."}` with status 404. |
+| POST | `/api/v1/places/<place_id>/reports` | Accepts a JSON object `{"wait_minutes": <integer>}`. A valid crowd report is stored and returned with status 201. Invalid JSON is status 400 and writes nothing. |
 
-The current estimate is the median of reports observed in the last hour. The page shows the sample count and the latest observation time in the place's time zone. If that hour has no reports, the estimate is unavailable.
+The current estimate is the median of reports observed in the last hour. It includes the sample count and the latest observation time. The HTML page shows that time in the place's time zone. The API returns a number of minutes, or `null` when the hour has no reports, plus `latest_observed_at` in ISO 8601. If that hour has no reports, the estimate is unavailable.
+
+HTML search and the API both treat the query as literal text. `%` and `_` are not wildcards.
+
+### API examples
+
+```bash
+curl -sS -D - "http://127.0.0.1:5001/api/v1/places?q=harbor"
+curl -sS -D - "http://127.0.0.1:5001/api/v1/places/1"
+curl -sS -D - -H "Content-Type: application/json" \
+  -d '{"wait_minutes": 15}' \
+  "http://127.0.0.1:5001/api/v1/places/1/reports"
+curl -sS -D - -H "Content-Type: application/json" \
+  -d '{"wait_minutes": "15"}' \
+  "http://127.0.0.1:5001/api/v1/places/1/reports"
+```
+
+A saved report looks like:
+
+```json
+{
+  "id": 217,
+  "place_id": 1,
+  "wait_minutes": 15,
+  "observed_at": "2026-12-03T18:45:00.000000+00:00",
+  "received_at": "2026-12-03T18:45:00.000000+00:00",
+  "source": "crowd"
+}
+```
+
+Timestamps are UTC ISO 8601. `source` is `crowd` for form and API submissions, and `seed` for generated demo rows. The place detail response includes that report in `reports`, and its `estimate.minutes` is either a number or `null`.
+
+These request bodies are rejected with status 400 and do not insert a row: missing `wait_minutes`, `null`, a boolean, a string, a decimal, a value outside 0 through 240, a non-object JSON body, malformed JSON, and a request that is not `application/json`. An unknown place id is status 404 for both the API and the HTML page. The HTML 404 is an HTML page. The API 404 is JSON.
 
 ## Seed data
 
@@ -49,11 +100,44 @@ The current estimate is the median of reports observed in the last hour. The pag
 flask --app waitwise seed
 ```
 
-The command loads fictional restaurants, clinics, government offices, and coffee shops, including observations from the last hour so a current estimate is visible. Each seed report has a stable key. Running the command again updates those same rows and does not insert duplicates. Reports submitted through the form use source `crowd` and are left as they are.
+The command loads fictional restaurants, clinics, government offices, and coffee shops, including observations from the last hour so a current estimate is visible. Each seed report has a stable key. Running the command again updates those same rows and does not insert duplicates. Reports submitted through the form or the API use source `crowd` and are left as they are. The collector does not update seed places or seed reports.
+
+## Collector
+
+Stop Flask first (Ctrl-C in its terminal) so the collector is clearly a separate process. PostgreSQL keeps running.
+
+```bash
+source .venv/bin/activate
+set -a
+source .env
+set +a
+python -m waitwise.collector
+```
+
+The command exits 0 when every curated place and weather observation is saved. A provider failure or a partial run prints `status: failed` or `status: partial` and exits 1. Rows that were already valid stay in the database. Run it again the same way; place rows are updated in place, and a weather observation with the same place, provider, and timestamp is not inserted twice.
+
+The curated places are Blue Bottle Coffee on Sutter Street in San Francisco, Pike Place Chowder in Seattle, Seattle City Hall, and One Medical on Clay Street in San Francisco. Hours come from one Overpass request. The collector tries `https://overpass-api.de/api/interpreter` and, if that instance times out or returns an error, `https://overpass.openstreetmap.fr/api/interpreter`. Weather comes from one Open-Meteo request per saved place. Each request has a 5-second connect timeout and a 25-second read timeout, and responses larger than 1 MB are rejected. A failed endpoint is printed. Previously saved rows are kept when every endpoint fails.
+
+Inspect the saved rows:
+
+```bash
+docker compose exec postgres psql -U waitwise -d waitwise -c \
+  "SELECT id, name, provider, provider_id, time_zone, latitude, longitude, opening_hours FROM places WHERE provider = 'openstreetmap' ORDER BY name;"
+docker compose exec postgres psql -U waitwise -d waitwise -c \
+  "SELECT id, place_id, provider, observed_at, temperature_c, precipitation_mm, weather_code, wind_speed_kmh FROM weather_observations ORDER BY id;"
+```
+
+Opening hours use the same JSON shape as the seed data: a key for each weekday and a list of `[start, end]` spans. An empty list means that day is closed. A null `opening_hours` value means the hours are unknown. The supported text is a weekly schedule: `24/7`, day lists and ranges such as `Mo-Fr` or `Fr,Sa`, times `HH:MM-HH:MM` (`24:00` only as an end), comma-separated spans, and `off`. Holidays, months, sunrise/sunset, comments, and ranges that cross midnight are unsupported. If a later refresh fails or the hours are unsupported, the last parsed week is left as it was.
+
+### Attribution
+
+Place names, coordinates, and opening hours are © OpenStreetMap contributors and are available under the Open Database License. They are fetched from a public Overpass API interpreter (`https://overpass-api.de/api/interpreter`, then `https://overpass.openstreetmap.fr/api/interpreter` if the first one fails). See https://www.openstreetmap.org/copyright.
+
+Weather observations are from Open-Meteo.com under the CC BY 4.0 license: https://open-meteo.com/. The collector stores the current observation only. It does not forecast a wait.
 
 ## Restart Flask without losing reports
 
-Ctrl-C stops only the Flask process. PostgreSQL keeps running in Docker, and the `waitwise-postgres` volume keeps the tables and reports.
+Ctrl-C stops only the Flask process. PostgreSQL keeps running in Docker, and the `waitwise-postgres` volume keeps the tables, reports, collected places, and weather.
 
 In a new terminal:
 
@@ -77,8 +161,10 @@ docker compose up -d --wait
 
 ## Data stored for later milestones
 
-Places store an IANA time zone, optional opening hours, optional provider metadata, and a demo flag. Wait reports store the wait in minutes, timezone-aware `observed_at` and `received_at` timestamps, and a source of `seed` or `crowd`. The database checks that a wait is from 0 through 240 minutes, enforces the place foreign key, and indexes reports by place and observation time. Schema changes go through Alembic rather than being created at app startup.
+Places store an IANA time zone, optional opening hours, optional provider metadata, and a demo flag. Collector rows also store `provider`, `provider_id`, `latitude`, and `longitude`. Wait reports store the wait in minutes, timezone-aware `observed_at` and `received_at` timestamps, and a source of `seed` or `crowd`. Weather rows store the provider name `open-meteo`, the observation time, the time the row was received, temperature, precipitation, a weather code, and wind speed. The database checks that a wait is from 0 through 240 minutes, enforces place foreign keys, and indexes reports by place and observation time. Weather rows are unique for a place, provider, and observation time. Schema changes go through Alembic rather than being created at app startup.
 
 ## Design notes
 
-PostgreSQL is the shared store for this web process and for the later collector and analyzer. Reports have to outlive a Flask restart, and the same rows need timezone-aware timestamps and a real constraint on wait minutes. Alembic applies that schema to an empty database in one repeatable step, so local Docker and a later production database follow the same migration instead of a one-off `create_all`.
+PostgreSQL is the shared store for the web process and the collector, which run as separate processes. Reports have to outlive a Flask restart, and the same rows need timezone-aware timestamps and a real constraint on wait minutes. Alembic applies that schema to an empty database, and later revisions upgrade a database that already has reports, so local Docker and a later production database follow the same migrations instead of a one-off `create_all`.
+
+The API reuses the HTML search and the one-hour median. JSON reports require an actual integer, while the HTML form still accepts the same digits typed into a text field. The collector keeps fictional seed rows separate by writing only places with an OpenStreetMap provider id, and it refuses to replace a parsed opening-hours week with an unknown or unsupported value.
