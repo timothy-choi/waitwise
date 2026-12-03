@@ -7,3 +7,4 @@ psycopg[binary]==3.3.9
 python-dotenv==1.2.4
 Jinja2==3.1.6
 requests==2.34.2
+gunicorn==27.0.1
