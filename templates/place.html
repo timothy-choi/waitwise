@@ -22,6 +22,21 @@
     {% endif %}
   </section>
 
+  <section class="forecast" aria-labelledby="forecast-heading">
+    <h2 id="forecast-heading">Recommended arrival</h2>
+    {% if forecast.available %}
+      <p class="estimate-value">{{ forecast.window_label }}</p>
+      <p>Predicted wait: {{ forecast.minutes_label }} minutes.</p>
+      <p>Based on {{ forecast.sample_count }} past waits. {{ forecast.bucket_text }}</p>
+      {% if forecast.uses_demo_data %}
+        <p class="banner">This recommendation is based on fictional demo data.</p>
+      {% endif %}
+    {% else %}
+      <p class="estimate-value">Unavailable</p>
+      <p>{{ forecast.reason_text }}</p>
+    {% endif %}
+  </section>
+
   <section class="report-form" aria-labelledby="report-heading">
     <h2 id="report-heading">Report a wait you observed</h2>
     <form method="post" action="{{ url_for('web.create_report', place_id=place.id) }}" novalidate>

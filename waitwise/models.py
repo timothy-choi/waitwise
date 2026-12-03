@@ -1,4 +1,4 @@
-"""PostgreSQL tables for places, wait reports, and weather observations."""
+"""PostgreSQL tables for places, wait reports, weather, and forecasts."""
 
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import CheckConstraint, Index, UniqueConstraint
@@ -38,6 +38,7 @@ class Place(db.Model):
 
     reports = db.relationship("WaitReport", back_populates="place")
     weather_observations = db.relationship("WeatherObservation", back_populates="place")
+    forecast = db.relationship("Forecast", back_populates="place", uselist=False)
 
 
 class WaitReport(db.Model):
@@ -112,3 +113,63 @@ class WeatherObservation(db.Model):
     wind_speed_kmh = db.Column(db.Float, nullable=False)
 
     place = db.relationship("Place", back_populates="weather_observations")
+
+
+class Forecast(db.Model):
+    """The current forecast for one place.
+
+    The analyzer keeps one row per place and replaces it on each run. An
+    unavailable result clears the recommendation so an older window cannot
+    stay visible. Slot timestamps and the recommended window are timezone-aware
+    UTC. uses_demo_data is true when the place's fictional history was eligible.
+    """
+
+    __tablename__ = "forecasts"
+    __table_args__ = (
+        UniqueConstraint("place_id", name="uq_forecasts_place_id"),
+        CheckConstraint(
+            "bucket IS NULL OR bucket IN ('same_weekday', 'fallback')",
+            name="ck_forecasts_bucket",
+        ),
+        CheckConstraint(
+            "unavailable_reason IS NULL OR unavailable_reason IN "
+            "('unknown_hours', 'no_open_slot', 'insufficient_history')",
+            name="ck_forecasts_unavailable_reason",
+        ),
+        CheckConstraint(
+            "predicted_minutes IS NULL OR (predicted_minutes >= 0 AND predicted_minutes <= 240)",
+            name="ck_forecasts_predicted_minutes",
+        ),
+        CheckConstraint(
+            "sample_count IS NULL OR sample_count >= 2",
+            name="ck_forecasts_sample_count",
+        ),
+        CheckConstraint(
+            "(available AND recommended_start IS NOT NULL AND recommended_end IS NOT NULL "
+            "AND predicted_minutes IS NOT NULL AND sample_count IS NOT NULL "
+            "AND bucket IS NOT NULL AND unavailable_reason IS NULL) "
+            "OR (NOT available AND recommended_start IS NULL AND recommended_end IS NULL "
+            "AND predicted_minutes IS NULL AND sample_count IS NULL "
+            "AND bucket IS NULL AND unavailable_reason IS NOT NULL)",
+            name="ck_forecasts_availability",
+        ),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    place_id = db.Column(
+        db.Integer,
+        db.ForeignKey("places.id", name="fk_forecasts_place_id_places"),
+        nullable=False,
+    )
+    generated_at = db.Column(db.DateTime(timezone=True), nullable=False)
+    available = db.Column(db.Boolean, nullable=False)
+    unavailable_reason = db.Column(db.String(40), nullable=True)
+    recommended_start = db.Column(db.DateTime(timezone=True), nullable=True)
+    recommended_end = db.Column(db.DateTime(timezone=True), nullable=True)
+    predicted_minutes = db.Column(db.Float, nullable=True)
+    sample_count = db.Column(db.Integer, nullable=True)
+    bucket = db.Column(db.String(20), nullable=True)
+    slots = db.Column(JSONB, nullable=False)
+    uses_demo_data = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+
+    place = db.relationship("Place", back_populates="forecast")

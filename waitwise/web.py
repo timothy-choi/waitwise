@@ -139,11 +139,14 @@ def recent_report_rows(place: Place) -> list[dict]:
 
 
 def render_place(place: Place, *, error: str | None = None, entered: str = "", status: int = 200):
+    from waitwise.forecast import forecast_view
+
     now = _utcnow()
     body = render_template(
         "place.html",
         place=place,
         estimate=current_estimate(place, now),
+        forecast=forecast_view(place, now),
         reports=recent_report_rows(place),
         hour_lines=opening_hour_lines(place.opening_hours),
         error=error,
