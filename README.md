@@ -232,7 +232,7 @@ Use your own app name in place of `YOUR-APP-NAME`. The Heroku CLI must already b
 
 ```bash
 heroku create YOUR-APP-NAME
-heroku addons:create heroku-postgresql:essential-0 -- --version=16 -a YOUR-APP-NAME
+heroku addons:create heroku-postgresql:essential-0 -a YOUR-APP-NAME -- --version=16
 heroku pg:wait -a YOUR-APP-NAME
 git push heroku <reviewed-commit>:main
 ```
@@ -265,11 +265,15 @@ python -m waitwise.collector
 python -m waitwise.analyzer
 ```
 
-Run the collector on its own schedule, for example once a day. Run the analyzer on its own schedule, for example once an hour. A saved demo recommendation disappears from the page after its arrival window starts, even though the row is still in PostgreSQL. Before grading, run the analyzer once by hand so the demo windows are in the future:
+Run the collector on its own schedule, for example once a day. Run the analyzer on its own schedule, for example once an hour. A saved demo recommendation disappears from the page after its arrival window starts, even though the row is still in PostgreSQL. Before grading, run the analyzer once by hand so the demo windows are in the future.
+
+Get the app's Web URL from `heroku apps:info -a YOUR-APP-NAME`. Set `BASE_URL` to that URL with no trailing slash. Heroku CLI commands keep using `YOUR-APP-NAME`.
 
 ```bash
+heroku apps:info -a YOUR-APP-NAME
+BASE_URL="https://the-web-url-from-apps-info"
 heroku run -a YOUR-APP-NAME python -m waitwise.analyzer
-curl -sS "https://YOUR-APP-NAME.herokuapp.com/api/v1/places/1"
+curl -sS "$BASE_URL/api/v1/places/1"
 ```
 
 `forecast.available` should be `true`, and `recommended_start` should be later than the current time. If the place page says the recommended window has already started, run the analyzer again and repeat the request.
@@ -277,12 +281,14 @@ curl -sS "https://YOUR-APP-NAME.herokuapp.com/api/v1/places/1"
 ### Production smoke checks
 
 ```bash
-curl -sS -D - "https://YOUR-APP-NAME.herokuapp.com/"
-curl -sS -D - "https://YOUR-APP-NAME.herokuapp.com/places/1"
-curl -sS -D - "https://YOUR-APP-NAME.herokuapp.com/api/v1/places/1"
+heroku apps:info -a YOUR-APP-NAME
+BASE_URL="https://the-web-url-from-apps-info"
+curl -sS -D - "$BASE_URL/"
+curl -sS -D - "$BASE_URL/places/1"
+curl -sS -D - "$BASE_URL/api/v1/places/1"
 curl -sS -D - -H "Content-Type: application/json" \
   -d '{"wait_minutes": 15}' \
-  "https://YOUR-APP-NAME.herokuapp.com/api/v1/places/1/reports"
+  "$BASE_URL/api/v1/places/1/reports"
 heroku run -a YOUR-APP-NAME python -m waitwise.collector
 heroku run -a YOUR-APP-NAME python -m waitwise.analyzer
 ```
