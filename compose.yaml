@@ -1,5 +1,6 @@
-# Local PostgreSQL for WaitWise. The password below matches .env.example and is
-# only for this development database.
+# Local PostgreSQL for WaitWise. The password below matches .env.example.
+# `postgres` is the development database. `postgres-test` is only for the
+# integration suite and uses a separate volume.
 name: waitwise
 
 services:
@@ -21,5 +22,24 @@ services:
       start_period: 3s
     restart: unless-stopped
 
+  postgres-test:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: waitwise
+      POSTGRES_PASSWORD: waitwise
+      POSTGRES_DB: waitwise_test
+    ports:
+      - "55433:5432"
+    volumes:
+      - waitwise-postgres-test:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U waitwise -d waitwise_test"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 3s
+    restart: unless-stopped
+
 volumes:
   waitwise-postgres:
+  waitwise-postgres-test:

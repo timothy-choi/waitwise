@@ -215,7 +215,24 @@ python -m pip install -r requirements-dev.txt
 python -m pytest tests/unit -q
 ```
 
-`requirements-dev.txt` includes the runtime packages plus pytest. The unit tests cover opening-hour and weather cleaning, forecast rules, both wait validators, and the JSON handlers. They use fixed timestamps and replace the database calls inside the handlers. They do not start PostgreSQL, RabbitMQ, or the live Overpass and Open-Meteo clients. A full integration suite is a later milestone.
+`requirements-dev.txt` includes the runtime packages plus pytest. The unit tests cover opening-hour and weather cleaning, forecast rules, both wait validators, the JSON handlers, and the in-memory event broker. They use fixed timestamps and do not start PostgreSQL, RabbitMQ, or the live Overpass and Open-Meteo clients.
+
+## Integration tests
+
+The integration suite uses a separate PostgreSQL database. It refuses to start unless `TEST_DATABASE_URL` is set, and it never reads `DATABASE_URL` as a fallback. The database name must contain `test`.
+
+Start only the test database, then run both suites from the repository root:
+
+```bash
+source .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+docker compose up -d --wait postgres-test
+python -m pytest tests/unit -q
+TEST_DATABASE_URL=postgresql+psycopg://waitwise:waitwise@127.0.0.1:55433/waitwise_test \
+  python -m pytest tests/integration -q
+```
+
+`postgres-test` listens on port 55433 and stores its data in the `waitwise-postgres-test` volume, not the development volume. The suite applies the Alembic migrations to that database and clears its tables before each test. Provider responses come from `PlacesClientMock` and `WeatherClientMock`. `InMemoryBrokerFake` records published events. Neither suite calls Overpass, Open-Meteo, or RabbitMQ.
 
 ## Production release on Heroku
 
