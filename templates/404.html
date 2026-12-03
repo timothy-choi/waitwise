@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}Place not found · WaitWise{% endblock %}
+{% block content %}
+<section class="panel">
+  <h1>Place not found</h1>
+  <p>That place is not in the directory. The link may be wrong, or the place was never saved.</p>
+  <p class="nav-link"><a href="{{ url_for('web.index') }}">Back to places</a></p>
+</section>
+{% endblock %}
