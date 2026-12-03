@@ -219,7 +219,13 @@ python -m pytest tests/unit -q
 
 ## Integration tests
 
-The integration suite uses a separate PostgreSQL database. It refuses to start unless `TEST_DATABASE_URL` is set, and it never reads `DATABASE_URL` as a fallback. The database name must contain `test`.
+The integration suite accepts only the local Compose database:
+
+```text
+postgresql+psycopg://waitwise:waitwise@127.0.0.1:55433/waitwise_test
+```
+
+Set that value as `TEST_DATABASE_URL`. The suite checks the host, port, and database name before it connects, and it never reads `DATABASE_URL` as a fallback. It refuses a missing or malformed URL, the development database, a different host or port, another database whose name contains `test`, and query options that change the connection target. A GitHub Actions database target is a later milestone.
 
 Start only the test database, then run both suites from the repository root:
 
