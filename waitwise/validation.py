@@ -30,7 +30,10 @@ def parse_wait_minutes(raw: object) -> WaitMinutesParse:
             error="Enter a whole number of minutes, without decimals."
         )
 
-    minutes = int(text)
+    try:
+        minutes = int(text)
+    except ValueError:
+        return WaitMinutesParse(error="Enter a wait from 0 through 240 minutes.")
     if minutes > 240:
         return WaitMinutesParse(error="Enter a wait from 0 through 240 minutes.")
 
