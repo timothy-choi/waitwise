@@ -225,7 +225,7 @@ The integration suite accepts only the local Compose database:
 postgresql+psycopg://waitwise:waitwise@127.0.0.1:55433/waitwise_test
 ```
 
-Set that value as `TEST_DATABASE_URL`. The suite checks the host, port, and database name before it connects, and it never reads `DATABASE_URL` as a fallback. It refuses a missing or malformed URL, the development database, a different host or port, another database whose name contains `test`, and query options that change the connection target. A GitHub Actions database target is a later milestone.
+Set that value as `TEST_DATABASE_URL`. The suite checks the host, port, and database name before it connects, and it never reads `DATABASE_URL` as a fallback. It refuses a missing or malformed URL, the development database, a different host or port, another database whose name contains `test`, and query options that change the connection target. The GitHub Actions workflow uses this same URL.
 
 Start only the test database, then run both suites from the repository root:
 
@@ -239,6 +239,22 @@ TEST_DATABASE_URL=postgresql+psycopg://waitwise:waitwise@127.0.0.1:55433/waitwis
 ```
 
 `postgres-test` listens on port 55433 and stores its data in the `waitwise-postgres-test` volume, not the development volume. The suite applies the Alembic migrations to that database and clears its tables before each test. Provider responses come from `PlacesClientMock` and `WeatherClientMock`. `InMemoryBrokerFake` records published events. Neither suite calls Overpass, Open-Meteo, or RabbitMQ.
+
+## Continuous integration
+
+`.github/workflows/pipeline.yml` runs on every push and every pull request. The Tests job uses a GitHub-hosted Ubuntu runner, installs Python from `.python-version` (3.13), and installs `requirements-dev.txt`. It starts a PostgreSQL 16 service container with test-only credentials, creates a disposable `waitwise_test` database, and waits until `pg_isready -U waitwise -d waitwise_test` succeeds. Host port 55433 is mapped to container port 5432.
+
+The job then runs two separate steps:
+
+```bash
+python -m pytest tests/unit -q
+TEST_DATABASE_URL=postgresql+psycopg://waitwise:waitwise@127.0.0.1:55433/waitwise_test \
+  python -m pytest tests/integration -q
+```
+
+The integration step uses the same URL the local suite accepts. The existing fixture checks that target before it connects and then applies the Alembic migrations. A failing test fails the job. The workflow has read-only `contents` permission. It does not receive production credentials and does not call Overpass or Open-Meteo.
+
+On GitHub, open the Actions tab, select the Pipeline workflow, and open the run for the commit or pull request. The Tests job lists the Unit tests and Integration tests steps, and each step log contains that suite's pytest result.
 
 ## Production release on Heroku
 
