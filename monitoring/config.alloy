@@ -1,0 +1,27 @@
+// Scrape the production web process over HTTPS and forward samples to Grafana Cloud.
+// Samples are sent only while this Alloy process is running.
+
+prometheus.scrape "waitwise" {
+	targets = [{
+		__address__ = sys.env("WAITWISE_METRICS_ADDRESS"),
+	}]
+	scheme       = "https"
+	metrics_path = "/metrics"
+
+	authorization {
+		type        = "Bearer"
+		credentials = sys.env("WAITWISE_METRICS_TOKEN")
+	}
+	forward_to = [prometheus.remote_write.grafana_cloud.receiver]
+}
+
+prometheus.remote_write "grafana_cloud" {
+	endpoint {
+		url = sys.env("GRAFANA_CLOUD_REMOTE_WRITE_URL")
+
+		basic_auth {
+			username = sys.env("GRAFANA_CLOUD_REMOTE_WRITE_USERNAME")
+			password = sys.env("GRAFANA_CLOUD_REMOTE_WRITE_PASSWORD")
+		}
+	}
+}

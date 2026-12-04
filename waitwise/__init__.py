@@ -23,10 +23,14 @@ def create_app() -> Flask:
     app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"pool_pre_ping": True}
 
     from waitwise.api import api
+    from waitwise.health import health
+    from waitwise.metrics import register_metrics
     from waitwise.models import db
     from waitwise.web import bp
 
     db.init_app(app)
+    register_metrics(app)
+    app.register_blueprint(health)
     app.register_blueprint(bp)
     app.register_blueprint(api)
     _register_commands(app)

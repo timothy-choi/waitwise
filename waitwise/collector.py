@@ -9,6 +9,7 @@ stores one current Open-Meteo observation per place. A later milestone can
 call run_collection() from a scheduler. Fictional seed places are not updated.
 """
 
+import time
 from datetime import datetime, timezone
 
 from sqlalchemy import select
@@ -26,6 +27,7 @@ from waitwise.providers.places import NormalizedPlace
 from waitwise.providers.clients import PlacesClient, WeatherClient
 from waitwise.providers.weather import ATTRIBUTION as WEATHER_ATTRIBUTION
 from waitwise.providers.weather import NormalizedWeather
+from waitwise.worker_log import log_worker_run
 
 
 def assign_opening_hours(place: Place, *, status: str, hours: dict | None) -> str:
@@ -124,17 +126,20 @@ def run_collection(places_client=None, weather_client=None) -> int:
     """
     from waitwise import create_app
 
+    started = time.perf_counter()
     try:
         app = create_app()
     except RuntimeError as exc:
         print(f"FAIL setup: {_public_error(exc)}")
         print("status: failed")
+        _log_collector(started, "failed", _collector_counts())
         return 1
 
     with app.app_context():
         return _collect(
             places_client or PlacesClient(),
             weather_client or WeatherClient(),
+            started,
         )
 
 
@@ -142,12 +147,13 @@ def main() -> int:
     return run_collection()
 
 
-def _collect(places_client, weather_client) -> int:
+def _collect(places_client, weather_client, started: float) -> int:
     print("WaitWise collector")
     print(f"Started at {_utcnow().isoformat()}")
     print(f"Places: {PLACE_ATTRIBUTION} via {PLACE_PROVIDER}")
     print(f"Weather: {WEATHER_ATTRIBUTION}")
 
+    counts = _collector_counts()
     try:
         db.session.execute(select(1))
     except Exception as exc:
@@ -155,6 +161,7 @@ def _collect(places_client, weather_client) -> int:
         print(f"FAIL database: {_public_error(exc)}")
         print("Previously saved places and weather were left unchanged.")
         print("status: failed")
+        _log_collector(started, "failed", counts)
         return 1
 
     try:
@@ -163,10 +170,12 @@ def _collect(places_client, weather_client) -> int:
         print(f"FAIL places: {exc}")
         print("Previously saved places and weather were left unchanged.")
         print("status: failed")
+        _log_collector(started, "failed", counts)
         return 1
     except ValueError as exc:
         print(f"FAIL places: {exc}")
         print("status: failed")
+        _log_collector(started, "failed", counts)
         return 1
 
     for failure in endpoint_failures:
@@ -242,6 +251,10 @@ def _collect(places_client, weather_client) -> int:
             f"temperature_c={reading.temperature_c} ({outcome})"
         )
 
+    counts["places_saved"] = len(saved)
+    counts["weather_inserted"] = weather_inserted
+    counts["weather_existing"] = weather_existing
+    counts["failures"] = len(failures)
     print(
         "Summary: "
         f"{len(saved)} places saved, "
@@ -250,10 +263,31 @@ def _collect(places_client, weather_client) -> int:
         f"{len(failures)} failed."
     )
     if failures:
-        print("status: failed" if not saved else "status: partial")
+        outcome = "failed" if not saved else "partial"
+        print("status: failed" if outcome == "failed" else "status: partial")
+        _log_collector(started, outcome, counts)
         return 1
     print("status: ok")
+    _log_collector(started, "ok", counts)
     return 0
+
+
+def _collector_counts() -> dict[str, int]:
+    return {
+        "places_saved": 0,
+        "weather_inserted": 0,
+        "weather_existing": 0,
+        "failures": 0,
+    }
+
+
+def _log_collector(started: float, outcome: str, counts: dict[str, int]) -> None:
+    log_worker_run(
+        worker="collector",
+        outcome=outcome,
+        started_perf=started,
+        counts=counts,
+    )
 
 
 def _utcnow() -> datetime:
