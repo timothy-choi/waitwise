@@ -7,9 +7,10 @@ Run it as its own process:
 The command reads RABBITMQ_URL and DATABASE_URL. It recomputes only the place
 named by each place_inputs_refreshed event. A delivery is acknowledged after
 the forecast transaction commits. A malformed or unusable event is rejected
-without requeue. A failed forecast write is not acknowledged; it is requeued
-after a short pause so the consumer does not spin. The hourly one-shot
-analyzer remains the way to refresh places between collector events.
+without requeue. The first failed forecast write is requeued after a short
+pause. If that redelivery fails again, the consumer rejects it without
+requeue and logs outcome=retry_exhausted. A later collector refresh publishes
+a new event, and the hourly analyzer still recomputes the place.
 """
 
 import os
@@ -88,7 +89,11 @@ def serve(
                         break
                     continue
                 generated_at = now if now is not None else datetime.now(timezone.utc)
-                decision = _decide(body if isinstance(body, bytes) else b"", generated_at)
+                decision = _decide(
+                    body if isinstance(body, bytes) else b"",
+                    generated_at,
+                    redelivered=bool(method.redelivered),
+                )
                 if decision == "ack":
                     channel.basic_ack(method.delivery_tag)
                 elif decision == "discard":
@@ -107,7 +112,7 @@ def serve(
         _close_consumer(connection, channel)
 
 
-def _decide(body: bytes, generated_at: datetime) -> str:
+def _decide(body: bytes, generated_at: datetime, *, redelivered: bool) -> str:
     try:
         event = parse_place_inputs_refreshed(body)
     except UnusableEvent as exc:
@@ -125,6 +130,12 @@ def _decide(body: bytes, generated_at: datetime) -> str:
         return "discard"
     except SQLAlchemyError as exc:
         _rollback()
+        if redelivered:
+            print(
+                "discarded place_inputs_refreshed "
+                f"event_id={event_id} place_id={place_id} outcome=retry_exhausted"
+            )
+            return "discard"
         print(f"FAIL forecast event_id={event_id} place_id={place_id}: {_safe_db_error(exc)}")
         return "requeue"
     except (ZoneInfoNotFoundError, ValueError, OSError):

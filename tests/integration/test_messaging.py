@@ -269,6 +269,91 @@ def test_failed_forecast_write_is_redelivered_once(app, monkeypatch, capsys):
     assert _queue_depth(url) == 0
 
 
+def test_retry_exhaustion_drops_the_failing_event_and_acks_the_next(app, monkeypatch, capsys):
+    url = _broker_url()
+    _purge(url)
+    failing_place_id = _insert_place(app, slug="retry-exhausted", name="Retry Exhausted")
+    valid_place_id = _insert_place(app, slug="retry-valid", name="Retry Valid")
+    with app.app_context():
+        _add_crowd(valid_place_id)
+        db.session.commit()
+        db.session.remove()
+    failing_event = "permanent-failure"
+    valid_event = "valid-after-failure"
+    publisher = RabbitMQPublisher(url, TEST_QUEUE)
+    for event_id, place_id in (
+        (failing_event, failing_place_id),
+        (valid_event, valid_place_id),
+    ):
+        publisher.publish(
+            "place_inputs_refreshed",
+            {
+                "event": "place_inputs_refreshed",
+                "event_id": event_id,
+                "place_id": place_id,
+                "refreshed_at": NOW.isoformat(),
+            },
+        )
+    publisher.close()
+
+    original_recompute = recompute_place
+    attempts = {"count": 0}
+
+    def recompute(place_id, generated_at):
+        if place_id == failing_place_id:
+            attempts["count"] += 1
+            raise OperationalError(
+                "COMMIT",
+                {},
+                Exception("postgresql://waitwise:super-secret-password@db.internal:5432/waitwise"),
+            )
+        return original_recompute(place_id, generated_at)
+
+    monkeypatch.setattr("waitwise.analyzer_consumer.recompute_place", recompute)
+    assert (
+        serve(
+            url=url,
+            queue=TEST_QUEUE,
+            now=NOW,
+            stop_after=3,
+            idle_seconds=2,
+            requeue_delay_seconds=0.05,
+        )
+        == 0
+    )
+    output = capsys.readouterr().out
+    assert (
+        output.count(
+            f"FAIL forecast event_id={failing_event} place_id={failing_place_id}: OperationalError"
+        )
+        == 1
+    )
+    assert (
+        output.count(
+            "discarded place_inputs_refreshed "
+            f"event_id={failing_event} place_id={failing_place_id} outcome=retry_exhausted"
+        )
+        == 1
+    )
+    assert "super-secret-password" not in output
+    assert "db.internal" not in output
+    assert (
+        f"consumed place_inputs_refreshed event_id={valid_event} place_id={valid_place_id} "
+        f"outcome=recommended generated_at={NOW.isoformat()}"
+    ) in output
+    assert attempts["count"] == 2
+    assert _queue_depth(url) == 0
+    with app.app_context():
+        failed_rows = db.session.scalars(
+            select(Forecast).where(Forecast.place_id == failing_place_id)
+        ).all()
+        saved = db.session.scalar(select(Forecast).where(Forecast.place_id == valid_place_id))
+        assert failed_rows == []
+        assert saved.generated_at == NOW
+        assert saved.predicted_minutes == 20
+        db.session.remove()
+
+
 def test_malformed_delivery_is_not_requeued(app, capsys):
     url = _broker_url()
     _purge(url)
@@ -327,11 +412,11 @@ class _SecretFailingPublisher:
         raise RuntimeError("amqp://waitwise:super-secret-password@broker.internal:5672/vhost")
 
 
-def _insert_place(app) -> int:
+def _insert_place(app, *, slug="blue-bottle-message", name="Blue Bottle") -> int:
     with app.app_context():
         place = Place(
-            slug="blue-bottle-message",
-            name="Blue Bottle",
+            slug=slug,
+            name=name,
             category="Cafe",
             time_zone="America/Los_Angeles",
             opening_hours=HOURS,

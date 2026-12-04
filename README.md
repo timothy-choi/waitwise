@@ -359,7 +359,7 @@ The consumer is a separate long-running process:
 python -m waitwise.analyzer_consumer
 ```
 
-It acknowledges a delivery only after the forecast transaction commits. `insufficient_history` is a successful save and is acknowledged. A malformed payload, an unexpected event, or an unknown place is discarded and is not requeued. A failed forecast write is left unacknowledged and is requeued after a one-second pause. Reprocessing the same place updates the existing forecast row.
+It acknowledges a delivery only after the forecast transaction commits. `insufficient_history` is a successful save and is acknowledged. A malformed payload, an unexpected event, or an unknown place is discarded and is not requeued. The first failed forecast write is left unacknowledged and is requeued after a one-second pause. If that redelivered attempt fails again, the consumer rejects the delivery without requeue and logs `outcome=retry_exhausted` with the event id and place id. A later collector refresh publishes a new event for that place, and the hourly analyzer still recomputes it. Reprocessing the same place updates the existing forecast row.
 
 The one-shot analyzer and the consumer can overlap. Each save compares `generated_at`. An older in-flight result leaves the newer row unchanged. Run the collector and the consumer locally with the same database the web app uses:
 

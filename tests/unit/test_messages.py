@@ -5,8 +5,13 @@ import json
 import pytest
 
 from waitwise.analyzer_consumer import main
-from waitwise.publishing import parse_place_inputs_refreshed, publisher_from_environment
-from waitwise.publishing import UnusableEvent
+from waitwise.publishing import (
+    PublishError,
+    RabbitMQPublisher,
+    UnusableEvent,
+    parse_place_inputs_refreshed,
+    publisher_from_environment,
+)
 
 
 def test_publisher_is_absent_when_the_broker_is_unset(monkeypatch):
@@ -41,6 +46,38 @@ def test_place_refresh_event_parses():
         "place_id": 4,
         "refreshed_at": "2026-12-03T00:00:00+00:00",
     }
+
+
+def test_channel_setup_failure_closes_the_connection(monkeypatch):
+    connection = _Connection()
+    monkeypatch.setattr("waitwise.publishing.open_connection", lambda url: connection)
+    publisher = RabbitMQPublisher("amqp://waitwise:super-secret-password@127.0.0.1:5672/%2F")
+
+    with pytest.raises(PublishError, match="^RuntimeError$"):
+        publisher.publish(
+            "place_inputs_refreshed",
+            {
+                "event_id": "setup-failed",
+                "place_id": 1,
+                "refreshed_at": "2026-12-03T00:00:00+00:00",
+            },
+        )
+
+    assert connection.closed is True
+    assert publisher._connection is None
+
+
+class _Connection:
+    def __init__(self):
+        self.closed = False
+        self.is_open = True
+
+    def channel(self):
+        raise RuntimeError("amqp://waitwise:super-secret-password@broker.internal:5672/vhost")
+
+    def close(self):
+        self.closed = True
+        self.is_open = False
 
 
 def test_malformed_events_are_unusable():

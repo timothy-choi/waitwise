@@ -80,13 +80,11 @@ class RabbitMQPublisher:
         if self._channel is not None and self._channel.is_open:
             return self._channel
         self.close()
-        connection = open_connection(self._url)
-        channel = connection.channel()
-        channel.queue_declare(queue=self._queue, durable=True)
-        channel.confirm_delivery()
-        self._connection = connection
-        self._channel = channel
-        return channel
+        self._connection = open_connection(self._url)
+        self._channel = self._connection.channel()
+        self._channel.queue_declare(queue=self._queue, durable=True)
+        self._channel.confirm_delivery()
+        return self._channel
 
 
 def publisher_from_environment(environ: dict[str, str] | None = None) -> RabbitMQPublisher | None:
