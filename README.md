@@ -227,32 +227,34 @@ postgresql+psycopg://waitwise:waitwise@127.0.0.1:55433/waitwise_test
 
 Set that value as `TEST_DATABASE_URL`. The suite checks the host, port, and database name before it connects, and it never reads `DATABASE_URL` as a fallback. It refuses a missing or malformed URL, the development database, a different host or port, another database whose name contains `test`, and query options that change the connection target. The GitHub Actions workflow uses this same URL.
 
-Start only the test database, then run both suites from the repository root:
+Start only the test database and the local broker, then run both suites from the repository root:
 
 ```bash
 source .venv/bin/activate
 python -m pip install -r requirements-dev.txt
-docker compose up -d --wait postgres-test
+docker compose up -d --wait postgres-test rabbitmq
 python -m pytest tests/unit -q
 TEST_DATABASE_URL=postgresql+psycopg://waitwise:waitwise@127.0.0.1:55433/waitwise_test \
+RABBITMQ_URL=amqp://waitwise:waitwise@127.0.0.1:5672/%2F \
   python -m pytest tests/integration -q
 ```
 
-`postgres-test` listens on port 55433 and stores its data in the `waitwise-postgres-test` volume, not the development volume. The suite applies the Alembic migrations to that database and clears its tables before each test. Provider responses come from `PlacesClientMock` and `WeatherClientMock`. `InMemoryBrokerFake` records published events. Neither suite calls Overpass, Open-Meteo, or RabbitMQ.
+`postgres-test` listens on port 55433 and stores its data in the `waitwise-postgres-test` volume, not the development volume. `rabbitmq` listens on port 5672 with the local user and password `waitwise`. The suite applies the Alembic migrations to the test database and clears its tables before each test. Messaging tests publish and consume on the queue `waitwise_test.place_inputs_refreshed`, and they purge that queue before they publish. Provider responses come from `PlacesClientMock` and `WeatherClientMock`. `InMemoryBrokerFake` records published events in the collector test that does not open a broker. The unit suite does not connect to PostgreSQL or RabbitMQ. Neither suite calls Overpass or Open-Meteo.
 
 ## Continuous integration
 
-`.github/workflows/pipeline.yml` runs on every push and every pull request. The Tests job uses a GitHub-hosted Ubuntu runner, installs Python from `.python-version` (3.13), and installs `requirements-dev.txt`. It starts a PostgreSQL 16 service container with test-only credentials, creates a disposable `waitwise_test` database, and waits until `pg_isready -U waitwise -d waitwise_test` succeeds. Host port 55433 is mapped to container port 5432.
+`.github/workflows/pipeline.yml` runs on every push and every pull request. The Tests job uses a GitHub-hosted Ubuntu runner, installs Python from `.python-version` (3.13), and installs `requirements-dev.txt`. It starts a PostgreSQL 16 service container with test-only credentials, creates a disposable `waitwise_test` database, and waits until `pg_isready -U waitwise -d waitwise_test` succeeds. Host port 55433 is mapped to container port 5432. The same job starts a disposable RabbitMQ 3.13 service with the user and password `waitwise`, maps host port 5672 to container port 5672, and waits until `rabbitmq-diagnostics -q check_port_listener 5672` succeeds.
 
 The job then runs two separate steps:
 
 ```bash
 python -m pytest tests/unit -q
 TEST_DATABASE_URL=postgresql+psycopg://waitwise:waitwise@127.0.0.1:55433/waitwise_test \
+RABBITMQ_URL=amqp://waitwise:waitwise@127.0.0.1:5672/%2F \
   python -m pytest tests/integration -q
 ```
 
-The integration step uses the same URL the local suite accepts. The existing fixture checks that target before it connects and then applies the Alembic migrations. A failing test fails the job. The workflow has read-only `contents` permission. It does not receive production credentials and does not call Overpass or Open-Meteo.
+The unit step does not set `TEST_DATABASE_URL` or `RABBITMQ_URL`. The integration step uses the same database URL the local suite accepts, and the local broker URL above. The existing fixture checks that database target before it connects and then applies the Alembic migrations. A failing test fails the job. The workflow has read-only `contents` permission. It does not receive production credentials and does not call Overpass or Open-Meteo.
 
 On GitHub, open the Actions tab, select the Pipeline workflow, and open the run for the commit or pull request. The Tests job lists the Unit tests and Integration tests steps, and each step log contains that suite's pytest result.
 
@@ -262,10 +264,11 @@ On GitHub, open the Actions tab, select the Pipeline workflow, and open the run 
 
 ```text
 web: gunicorn "waitwise:create_app()" --bind 0.0.0.0:$PORT
+worker: python -m waitwise.analyzer_consumer
 release: alembic upgrade head
 ```
 
-The release process applies Alembic migrations before the new web process starts. Do not create the Heroku app or the database until the reviewed commit is ready. The Essential-0 Postgres plan is a paid add-on. This repository does not contain a production `DATABASE_URL`.
+The release process applies Alembic migrations before the new web process starts. The `worker` process is the analyzer consumer. It does not change the web process, which still starts one Gunicorn worker. Do not create the Heroku app, the database, or a RabbitMQ broker until the reviewed commit is ready. The Essential-0 Postgres plan is a paid add-on. This repository does not contain a production `DATABASE_URL` or `RABBITMQ_URL`.
 
 Use your own app name in place of `YOUR-APP-NAME`. The Heroku CLI must already be logged in.
 
@@ -304,7 +307,7 @@ python -m waitwise.collector
 python -m waitwise.analyzer
 ```
 
-Schedule the collector daily and the analyzer hourly. A saved demo recommendation disappears from the page after its arrival window starts, even though the row is still in PostgreSQL. Before grading, run the analyzer once by hand so the demo windows are in the future. Each run prints its usual status line and one JSON completion record. See Production monitoring for how to tell a failed run from a missed run.
+Schedule the collector daily and the analyzer hourly. Keep both jobs after the messaging worker is running. The collector publishes a place event when hours are saved. The worker recomputes that place. The hourly analyzer still refreshes every place, so a new crowd report or an expired window is handled between collector events. A saved demo recommendation disappears from the page after its arrival window starts, even though the row is still in PostgreSQL. Before grading, run the analyzer once by hand so the demo windows are in the future. Each one-shot run prints its usual status line and one JSON completion record. See Production monitoring for how to tell a failed run from a missed run.
 
 Get the app's Web URL from `heroku apps:info -a YOUR-APP-NAME`. Set `BASE_URL` to that URL with no trailing slash. Heroku CLI commands keep using `YOUR-APP-NAME`.
 
@@ -344,6 +347,65 @@ set +a
 gunicorn "waitwise:create_app()" --bind 127.0.0.1:8000
 ```
 
+## Place refresh events
+
+A place refresh is the successful commit of that place row, including its opening hours. The collector publishes `place_inputs_refreshed` after that commit. The payload carries `event_id`, `place_id`, and `refreshed_at` in UTC. Weather is stored later and is not a forecast input, so a weather failure still leaves the event in place when the hours were saved. A place that fails to save publishes nothing.
+
+The queue `waitwise.place_inputs_refreshed` is durable, and each message is persistent. The publisher waits for a broker confirm. When `RABBITMQ_URL` is unset, the collector does not publish and its exit status still depends only on the place and weather steps. When publishing is configured and a confirm fails, the command prints `FAIL publish`, exits nonzero, and leaves the committed place and weather rows in PostgreSQL. That run can therefore show a successful place commit and a failed publish. The next collector run saves the place again and publishes a new event id. The consumer writes one forecast per place, so the later event replaces the forecast only when its generation time is at least as new as the stored row.
+
+The consumer is a separate long-running process:
+
+```bash
+python -m waitwise.analyzer_consumer
+```
+
+It acknowledges a delivery only after the forecast transaction commits. `insufficient_history` is a successful save and is acknowledged. A malformed payload, an unexpected event, or an unknown place is discarded and is not requeued. A failed forecast write is left unacknowledged and is requeued after a one-second pause. Reprocessing the same place updates the existing forecast row.
+
+The one-shot analyzer and the consumer can overlap. Each save compares `generated_at`. An older in-flight result leaves the newer row unchanged. Run the collector and the consumer locally with the same database the web app uses:
+
+```bash
+source .venv/bin/activate
+set -a
+source .env
+set +a
+docker compose up -d --wait rabbitmq
+export RABBITMQ_URL=amqp://waitwise:waitwise@127.0.0.1:5672/%2F
+python -m waitwise.analyzer_consumer
+```
+
+In another shell, with the same `DATABASE_URL` and `RABBITMQ_URL`, run `python -m waitwise.collector`. The collector log contains:
+
+```text
+published place_inputs_refreshed event_id=<event-id> place_id=<place-id> refreshed_at=<utc>
+```
+
+The consumer log contains the same event id:
+
+```text
+consumed place_inputs_refreshed event_id=<event-id> place_id=<place-id> outcome=<outcome> generated_at=<utc>
+```
+
+`outcome` is `recommended` or an unavailable reason. A real place often has `outcome=insufficient_history` until crowd reports accumulate. That outcome means the forecast row was saved. `generated_at` is the time of that write.
+
+### After the reviewed commit is deployed
+
+These steps configure the broker and start the worker. They are not part of this change: do not provision the broker or change the Heroku app until the reviewed commit is ready. Keep the daily collector job and the hourly analyzer job.
+
+1. Add a RabbitMQ broker to the Heroku app. Copy its AMQP URL into `RABBITMQ_URL`. Do not commit the URL. Leave `RABBITMQ_QUEUE` unset to use `waitwise.place_inputs_refreshed`.
+2. Deploy the reviewed commit: `git push heroku <reviewed-commit>:main`.
+3. Start the consumer: `heroku ps:scale worker=1 -a YOUR-APP-NAME`.
+4. Trigger one collector run: `heroku run -a YOUR-APP-NAME python -m waitwise.collector`.
+5. Trace one event id from the collector log to the worker log:
+
+```bash
+heroku logs -n 1500 -a YOUR-APP-NAME | grep 'published place_inputs_refreshed'
+heroku logs -n 1500 -a YOUR-APP-NAME | grep 'event_id=THE-EVENT-ID'
+BASE_URL="https://the-web-url-from-apps-info"
+curl -sS "$BASE_URL/api/v1/places/PLACE_ID"
+```
+
+The consumed line repeats `THE-EVENT-ID` and includes `place_id`, `outcome`, and `generated_at`. The place API's `forecast.generated_at` matches that `generated_at`. When the outcome is `insufficient_history`, `forecast.available` is false and `forecast.reason` is `insufficient_history`. The matching timestamp shows that this event wrote a fresh forecast.
+
 ## Production monitoring
 
 `GET /healthz` runs `SELECT 1`. It returns `{"status":"ok"}` with HTTP 200 when PostgreSQL answers, and `{"status":"unavailable"}` with HTTP 503 when it does not. The body does not include connection details or exception text. An external uptime check calls this URL directly. It does not depend on Grafana Alloy.
@@ -373,7 +435,7 @@ Samples reach Grafana only while this process is running. Stopping Alloy stops n
 
 For the uptime check, add an HTTPS monitor outside Heroku and outside Alloy, such as Grafana Cloud Synthetic Monitoring or another external checker. Point it at `$BASE_URL/healthz`, expect HTTP 200, and expect the body to contain `"status":"ok"`. A one-minute or five-minute interval is enough. Do not point it at `/metrics`.
 
-The collector and analyzer each print one JSON completion line after their existing status line. The fields are `timestamp` in UTC, `worker` (`collector` or `analyzer`), `outcome` (`ok`, `partial`, or `failed`), `duration_seconds`, and `counts`. Collector counts are `places_saved`, `weather_inserted`, `weather_existing`, and `failures`. `counts.failures` counts individual place or weather records that failed. It does not describe the run by itself: an early abort, such as the place provider failing before any record is attempted, has `counts.failures` of 0 and `outcome` of `failed`. Use `outcome` to judge the run. Analyzer counts are `places`, `forecasts_stored`, `available`, `unavailable`, `insufficient_history`, and `failures`. `forecasts_stored` increases only after a forecast commit succeeds. An analyzer run that stores `insufficient_history` still exits 0 with outcome `ok`. A partial run stores some rows, exits 1, keeps the existing `status: failed` or `status: partial` line, and sets outcome `partial`. A database error before any forecast commit exits 1 with outcome `failed`.
+The collector and analyzer each print one JSON completion line after their existing status line. The fields are `timestamp` in UTC, `worker` (`collector` or `analyzer`), `outcome` (`ok`, `partial`, or `failed`), `duration_seconds`, and `counts`. Collector counts are `places_saved`, `weather_inserted`, `weather_existing`, and `failures`. `counts.failures` counts individual place, weather, or publish failures. It does not describe the run by itself: an early abort, such as the place provider failing before any record is attempted, has `counts.failures` of 0 and `outcome` of `failed`. Use `outcome` to judge the run. Analyzer counts are `places`, `forecasts_stored`, `available`, `unavailable`, `insufficient_history`, and `failures`. `forecasts_stored` increases only after a forecast commit succeeds. An analyzer run that stores `insufficient_history` still exits 0 with outcome `ok`. A partial run stores some rows, exits 1, keeps the existing `status: failed` or `status: partial` line, and sets outcome `partial`. A database error before any forecast commit exits 1 with outcome `failed`. A configured publish failure also exits 1. The place row from that refresh stays committed, and the completion outcome is `partial` when at least one place was saved.
 
 Find the latest completion for each worker with:
 
@@ -411,4 +473,4 @@ Places store an IANA time zone, optional opening hours, optional provider metada
 
 PostgreSQL is the shared store for the web process, the collector, and the analyzer, which run as separate processes. Reports have to outlive a Flask restart, and the same rows need timezone-aware timestamps and a real constraint on wait minutes. Alembic applies that schema to an empty database, and later revisions upgrade a database that already has reports, so local Docker and a later production database follow the same migrations instead of a one-off `create_all`. The analyzer writes the forecast before a request arrives, so the place page and the API read one saved recommendation instead of recalculating it. The unit tests exercise those rules without a database. On Heroku, the release command applies the same Alembic chain before the Gunicorn web process starts, and the collector and analyzer remain separate one-off commands.
 
-The API reuses the HTML search and the one-hour median. JSON reports require an actual integer, while the HTML form still accepts the same digits typed into a text field. The collector keeps fictional seed rows separate by writing only places with an OpenStreetMap provider id, and it refuses to replace a parsed opening-hours week with an unknown or unsupported value.
+The API reuses the HTML search and the one-hour median. JSON reports require an actual integer, while the HTML form still accepts the same digits typed into a text field. The collector keeps fictional seed rows separate by writing only places with an OpenStreetMap provider id, and it refuses to replace a parsed opening-hours week with an unknown or unsupported value. When `RABBITMQ_URL` is set, a committed place refresh publishes `place_inputs_refreshed`. The analyzer consumer writes that place's forecast. The hourly analyzer remains the refresh for crowd reports and expired windows.

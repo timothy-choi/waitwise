@@ -1,0 +1,409 @@
+"""Collector events, the RabbitMQ consumer, and one forecast per place."""
+
+import json
+import os
+import re
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
+
+import pytest
+from sqlalchemy import delete, func, select
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
+
+from tests.doubles import InMemoryBrokerFake, PlacesClientMock, WeatherClientMock
+from tests.integration.fixtures import curated_elements, weather_reading
+from waitwise.analyzer import recompute_place, run_analyzer
+from waitwise.analyzer_consumer import serve
+from waitwise.collector import run_collection
+from waitwise.models import Forecast, Place, WaitReport, db
+from waitwise.providers.http import ProviderError
+from waitwise.providers.places import CURATED_PLACES
+from waitwise.publishing import RabbitMQPublisher, open_connection
+
+NOW = datetime(2026, 12, 3, 0, 0, tzinfo=timezone.utc)
+OLDER = NOW - timedelta(hours=1)
+BLUE_BOTTLE = "node/1246390510"
+TEST_QUEUE = "waitwise_test.place_inputs_refreshed"
+HOURS = {day: [["17:00", "22:00"]] for day in (
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+)}
+CROWD = (
+    (datetime(2026, 11, 26, 1, 40, tzinfo=timezone.utc), 10),
+    (datetime(2026, 11, 19, 1, 50, tzinfo=timezone.utc), 30),
+)
+
+
+def test_collector_publishes_committed_refreshes_only(app):
+    elements = curated_elements()
+    failed_provider_id = CURATED_PLACES[0].provider_id
+    elements[failed_provider_id] = {"type": "node", "id": 1, "tags": {}}
+    broker = InMemoryBrokerFake()
+
+    code = run_collection(
+        places_client=PlacesClientMock(elements),
+        weather_client=WeatherClientMock(reading=weather_reading()),
+        publisher=broker,
+    )
+
+    assert code == 1
+    with app.app_context():
+        saved_ids = set(db.session.scalars(select(Place.id)).all())
+        failed = db.session.scalar(select(Place).where(Place.provider_id == failed_provider_id))
+        db.session.remove()
+    assert failed is None
+    assert len(broker.published) == len(saved_ids) == len(CURATED_PLACES) - 1
+    published_ids = set()
+    for event in broker.published:
+        assert event["event"] == "place_inputs_refreshed"
+        payload = event["payload"]
+        assert payload["event"] == "place_inputs_refreshed"
+        assert payload["event_id"]
+        datetime.fromisoformat(payload["refreshed_at"])
+        published_ids.add(payload["place_id"])
+    assert published_ids == saved_ids
+
+
+def test_weather_failure_still_publishes_the_committed_place(app):
+    broker = InMemoryBrokerFake()
+
+    code = run_collection(
+        places_client=PlacesClientMock(curated_elements()),
+        weather_client=WeatherClientMock(error=ProviderError("Open-Meteo", "offline")),
+        publisher=broker,
+    )
+
+    assert code == 1
+    assert len(broker.published) == len(CURATED_PLACES)
+    with app.app_context():
+        assert db.session.scalar(select(func.count()).select_from(Place)) == len(CURATED_PLACES)
+        db.session.remove()
+
+
+def test_collector_publishes_nothing_when_no_place_is_committed():
+    broker = InMemoryBrokerFake()
+
+    code = run_collection(
+        places_client=PlacesClientMock(error=ProviderError("Overpass", "every endpoint failed: mock")),
+        weather_client=WeatherClientMock(reading=weather_reading()),
+        publisher=broker,
+    )
+
+    assert code == 1
+    assert broker.published == []
+
+
+def test_publish_failure_keeps_the_committed_place_and_exits_nonzero(app, capsys):
+    code = run_collection(
+        places_client=PlacesClientMock(curated_elements()),
+        weather_client=WeatherClientMock(reading=weather_reading()),
+        publisher=_SecretFailingPublisher(),
+    )
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "status: partial" in captured.out
+    assert "The place refresh stayed committed" in captured.out
+    assert "super-secret-password" not in captured.out
+    assert "broker.internal" not in captured.out
+    assert "super-secret-password" not in captured.err
+    with app.app_context():
+        assert db.session.scalar(select(func.count()).select_from(Place)) == len(CURATED_PLACES)
+        db.session.remove()
+
+
+def test_collector_event_is_consumed_into_the_place_forecast(app, client, monkeypatch, capsys):
+    url = _broker_url()
+    _purge(url)
+    monkeypatch.setattr("waitwise.api._utcnow", lambda: NOW)
+    code = run_collection(
+        places_client=PlacesClientMock(curated_elements()),
+        weather_client=WeatherClientMock(reading=weather_reading()),
+        publisher=RabbitMQPublisher(url, TEST_QUEUE),
+    )
+    assert code == 0
+    peeked = _requeue_one_persistent_message(url)
+    assert peeked["event"] == "place_inputs_refreshed"
+    assert int(peeked["delivery_mode"]) == 2
+
+    with app.app_context():
+        place = db.session.scalar(select(Place).where(Place.provider_id == BLUE_BOTTLE))
+        place_id = place.id
+        _add_crowd(place_id)
+        db.session.commit()
+        db.session.remove()
+
+    assert serve(
+        url=url,
+        queue=TEST_QUEUE,
+        now=NOW,
+        stop_after=len(CURATED_PLACES),
+        idle_seconds=2,
+        requeue_delay_seconds=0.05,
+    ) == 0
+    output = capsys.readouterr().out
+    published = {
+        int(place_text): event_id
+        for event_id, place_text in re.findall(
+            r"published place_inputs_refreshed event_id=(\S+) place_id=(\d+)",
+            output,
+        )
+    }
+    consumed = re.findall(
+        r"consumed place_inputs_refreshed event_id=(\S+) place_id=(\d+) "
+        r"outcome=(\S+) generated_at=(\S+)",
+        output,
+    )
+    assert set(published) == {int(row[1]) for row in consumed}
+    for event_id, place_text, outcome, generated_at in consumed:
+        assert published[int(place_text)] == event_id
+        assert generated_at == NOW.isoformat()
+        if int(place_text) == place_id:
+            assert outcome == "recommended"
+        else:
+            assert outcome == "insufficient_history"
+
+    with app.app_context():
+        forecast = db.session.scalar(select(Forecast).where(Forecast.place_id == place_id))
+        assert forecast.available is True
+        assert forecast.predicted_minutes == 20
+        assert forecast.sample_count == 2
+        assert forecast.bucket == "same_weekday"
+        assert forecast.recommended_start == datetime(2026, 12, 3, 1, 30, tzinfo=timezone.utc)
+        assert forecast.recommended_end == datetime(2026, 12, 3, 2, 0, tzinfo=timezone.utc)
+        assert forecast.generated_at == NOW
+        assert db.session.scalar(select(func.count()).select_from(Forecast)) == len(CURATED_PLACES)
+        db.session.remove()
+
+    detail = client.get(f"/api/v1/places/{place_id}")
+    assert detail.status_code == 200
+    body = detail.json["forecast"]
+    assert body["available"] is True
+    assert body["minutes"] == 20
+    assert body["sample_count"] == 2
+    assert body["bucket"] == "same_weekday"
+    assert body["recommended_start"] == "2026-12-03T01:30:00+00:00"
+    assert body["recommended_end"] == "2026-12-03T02:00:00+00:00"
+    assert body["generated_at"] == "2026-12-03T00:00:00+00:00"
+    assert _queue_depth(url) == 0
+
+
+def test_failed_forecast_write_is_redelivered_once(app, monkeypatch, capsys):
+    url = _broker_url()
+    _purge(url)
+    place_id = _insert_place(app)
+    with app.app_context():
+        _add_crowd(place_id)
+        db.session.commit()
+        db.session.remove()
+    event_id = "redelivery-event"
+    publisher = RabbitMQPublisher(url, TEST_QUEUE)
+    publisher.publish(
+        "place_inputs_refreshed",
+        {
+            "event": "place_inputs_refreshed",
+            "event_id": event_id,
+            "place_id": place_id,
+            "refreshed_at": NOW.isoformat(),
+        },
+    )
+    publisher.close()
+
+    original_commit = Session.commit
+    calls = {"count": 0}
+
+    def commit(self, *args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise OperationalError(
+                "COMMIT",
+                {},
+                Exception("amqp://waitwise:super-secret-password@broker.internal:5672/vhost"),
+            )
+        return original_commit(self, *args, **kwargs)
+
+    monkeypatch.setattr(Session, "commit", commit)
+    assert serve(
+        url=url,
+        queue=TEST_QUEUE,
+        now=NOW,
+        stop_after=1,
+        idle_seconds=2,
+        requeue_delay_seconds=0.05,
+    ) == 0
+    failed = capsys.readouterr()
+    assert f"FAIL forecast event_id={event_id} place_id={place_id}: OperationalError" in failed.out
+    assert "super-secret-password" not in failed.out
+    assert "broker.internal" not in failed.out
+    assert _queue_depth(url) == 1
+    with app.app_context():
+        assert db.session.scalar(select(func.count()).select_from(Forecast)) == 0
+        db.session.remove()
+
+    assert serve(
+        url=url,
+        queue=TEST_QUEUE,
+        now=NOW,
+        stop_after=1,
+        idle_seconds=2,
+        requeue_delay_seconds=0.05,
+    ) == 0
+    saved = capsys.readouterr().out
+    assert (
+        f"consumed place_inputs_refreshed event_id={event_id} place_id={place_id} "
+        f"outcome=recommended generated_at={NOW.isoformat()}"
+    ) in saved
+    with app.app_context():
+        rows = db.session.scalars(select(Forecast).where(Forecast.place_id == place_id)).all()
+        assert len(rows) == 1
+        assert rows[0].generated_at == NOW
+        assert rows[0].predicted_minutes == 20
+        db.session.remove()
+    assert calls["count"] == 2
+    assert _queue_depth(url) == 0
+
+
+def test_malformed_delivery_is_not_requeued(app, capsys):
+    url = _broker_url()
+    _purge(url)
+    _publish_raw(url, b"not-json")
+    publisher = RabbitMQPublisher(url, TEST_QUEUE)
+    publisher.publish(
+        "place_inputs_refreshed",
+        {
+            "event": "place_inputs_refreshed",
+            "event_id": "missing-place",
+            "place_id": 999999,
+            "refreshed_at": NOW.isoformat(),
+        },
+    )
+    publisher.close()
+
+    assert serve(
+        url=url,
+        queue=TEST_QUEUE,
+        now=NOW,
+        stop_after=2,
+        idle_seconds=2,
+        requeue_delay_seconds=0.05,
+    ) == 0
+
+    output = capsys.readouterr().out
+    assert "discarded delivery: malformed JSON" in output
+    assert "event_id=missing-place place_id=999999 outcome=unknown_place" in output
+    assert "consumed place_inputs_refreshed" not in output
+    assert _queue_depth(url) == 0
+    with app.app_context():
+        assert db.session.scalar(select(func.count()).select_from(Forecast)) == 0
+        db.session.remove()
+
+
+def test_older_forecast_does_not_replace_a_newer_one(app):
+    place_id = _insert_place(app)
+    with app.app_context():
+        _add_crowd(place_id)
+        db.session.commit()
+        assert run_analyzer(now=NOW) == 0
+        db.session.execute(delete(WaitReport))
+        db.session.commit()
+        assert recompute_place(place_id, OLDER) == "kept_newer"
+        db.session.remove()
+        rows = db.session.scalars(select(Forecast).where(Forecast.place_id == place_id)).all()
+        assert len(rows) == 1
+        assert rows[0].generated_at == NOW
+        assert rows[0].available is True
+        assert rows[0].predicted_minutes == 20
+        db.session.remove()
+
+
+class _SecretFailingPublisher:
+    def publish(self, event_name: str, payload: dict) -> None:
+        raise RuntimeError("amqp://waitwise:super-secret-password@broker.internal:5672/vhost")
+
+
+def _insert_place(app) -> int:
+    with app.app_context():
+        place = Place(
+            slug="blue-bottle-message",
+            name="Blue Bottle",
+            category="Cafe",
+            time_zone="America/Los_Angeles",
+            opening_hours=HOURS,
+            is_demo=False,
+            created_at=NOW,
+        )
+        db.session.add(place)
+        db.session.flush()
+        place_id = place.id
+        db.session.commit()
+        db.session.remove()
+        return place_id
+
+
+def _add_crowd(place_id: int) -> None:
+    for observed_at, minutes in CROWD:
+        db.session.add(
+            WaitReport(
+                place_id=place_id,
+                wait_minutes=minutes,
+                observed_at=observed_at,
+                received_at=observed_at,
+                source="crowd",
+            )
+        )
+
+
+def _broker_url() -> str:
+    raw = os.environ.get("RABBITMQ_URL", "").strip()
+    parsed = urlsplit(raw)
+    if parsed.scheme != "amqp" or parsed.hostname != "127.0.0.1" or parsed.port != 5672:
+        pytest.fail("RABBITMQ_URL is required and must point at 127.0.0.1:5672")
+    return raw
+
+
+def _connection(url: str):
+    return open_connection(url)
+
+
+def _purge(url: str) -> None:
+    connection = _connection(url)
+    channel = connection.channel()
+    channel.queue_declare(queue=TEST_QUEUE, durable=True)
+    channel.queue_purge(TEST_QUEUE)
+    connection.close()
+
+
+def _queue_depth(url: str) -> int:
+    connection = _connection(url)
+    channel = connection.channel()
+    declared = channel.queue_declare(queue=TEST_QUEUE, durable=True)
+    depth = declared.method.message_count
+    connection.close()
+    return depth
+
+
+def _publish_raw(url: str, body: bytes) -> None:
+    connection = _connection(url)
+    channel = connection.channel()
+    channel.queue_declare(queue=TEST_QUEUE, durable=True)
+    channel.basic_publish(exchange="", routing_key=TEST_QUEUE, body=body)
+    connection.close()
+
+
+def _requeue_one_persistent_message(url: str) -> dict:
+    connection = _connection(url)
+    channel = connection.channel()
+    channel.queue_declare(queue=TEST_QUEUE, durable=True)
+    method, properties, body = channel.basic_get(TEST_QUEUE, auto_ack=False)
+    assert method is not None
+    payload = json.loads(body)
+    payload["delivery_mode"] = properties.delivery_mode
+    channel.basic_nack(method.delivery_tag, requeue=True)
+    connection.close()
+    return payload

@@ -3,13 +3,17 @@
 Run with `python -m waitwise.analyzer` while Flask is stopped. The command
 uses DATABASE_URL, replaces the current forecast for every place, and saves
 an unavailable result when a place has no eligible arrival window.
+
+A stored forecast is replaced only when this run's generated_at is at least
+as new as the row already there. An older in-flight result does not overwrite
+a newer forecast. The RabbitMQ consumer uses the same write.
 """
 
 import time
 from datetime import datetime, timezone
 
 from sqlalchemy import func, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from zoneinfo import ZoneInfoNotFoundError
 
 from waitwise.forecast import ObservedWait, build_forecast, slot_records
@@ -51,7 +55,7 @@ def run_analyzer(now: datetime | None = None, started_perf: float | None = None)
     for place, (place_id, place_name) in zip(places, labels, strict=True):
         try:
             result = _forecast_place(place, generated_at)
-            _save_forecast(place, generated_at, result)
+            action = _save_forecast(place_id, generated_at, result)
             db.session.commit()
         except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
             _rollback()
@@ -61,6 +65,9 @@ def run_analyzer(now: datetime | None = None, started_perf: float | None = None)
         except SQLAlchemyError as exc:
             counts["failures"] += 1
             return _database_failure(started, counts, exc, place_id, place_name)
+        if action == "kept_newer":
+            print(f"place {place_id} {place_name}: kept newer forecast")
+            continue
         counts["forecasts_stored"] += 1
         if result.available and result.recommended is not None:
             counts["available"] += 1
@@ -151,10 +158,54 @@ def _forecast_place(place: Place, now: datetime):
     )
 
 
-def _save_forecast(place: Place, generated_at: datetime, result) -> None:
-    row = db.session.scalar(select(Forecast).where(Forecast.place_id == place.id))
+class UnknownPlace(LookupError):
+    """The event names a place that is not in the database."""
+
+
+def recompute_place(place_id: int, generated_at: datetime) -> str:
+    """Recompute one place, commit, and return the forecast outcome.
+
+    insufficient_history is a successful stored result. kept_newer means a
+    newer forecast was left in place. The caller acknowledges a delivery only
+    after this commit returns.
+    """
+    place = db.session.get(Place, place_id)
+    if place is None:
+        raise UnknownPlace(place_id)
+    place_name = place.name
+    result = _forecast_place(place, generated_at)
+    action = _save_forecast(place_id, generated_at, result)
+    db.session.commit()
+    if action == "kept_newer":
+        print(f"place {place_id} {place_name}: kept newer forecast")
+        return "kept_newer"
+    _print_place(place_id, place_name, result)
+    if result.available and result.recommended is not None:
+        return "recommended"
+    return result.reason
+
+
+def _save_forecast(place_id: int, generated_at: datetime, result) -> str:
+    """Insert or replace one forecast. Return stored or kept_newer."""
+    last_error: IntegrityError | None = None
+    for _attempt in range(2):
+        try:
+            return _write_forecast(place_id, generated_at, result)
+        except IntegrityError as exc:
+            _rollback()
+            last_error = exc
+    assert last_error is not None
+    raise last_error
+
+
+def _write_forecast(place_id: int, generated_at: datetime, result) -> str:
+    row = db.session.scalar(
+        select(Forecast).where(Forecast.place_id == place_id).with_for_update()
+    )
+    if row is not None and _as_utc(row.generated_at) > _as_utc(generated_at):
+        return "kept_newer"
     if row is None:
-        row = Forecast(place_id=place.id)
+        row = Forecast(place_id=place_id)
         db.session.add(row)
     row.generated_at = generated_at
     row.uses_demo_data = result.uses_demo_data
@@ -167,14 +218,22 @@ def _save_forecast(place: Place, generated_at: datetime, result) -> None:
         row.predicted_minutes = result.recommended.minutes
         row.sample_count = result.recommended.sample_count
         row.bucket = result.recommended.bucket
-        return
-    row.available = False
-    row.unavailable_reason = result.reason
-    row.recommended_start = None
-    row.recommended_end = None
-    row.predicted_minutes = None
-    row.sample_count = None
-    row.bucket = None
+    else:
+        row.available = False
+        row.unavailable_reason = result.reason
+        row.recommended_start = None
+        row.recommended_end = None
+        row.predicted_minutes = None
+        row.sample_count = None
+        row.bucket = None
+    db.session.flush()
+    return "stored"
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 def _print_place(place_id: int, place_name: str, result) -> None:

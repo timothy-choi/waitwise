@@ -40,6 +40,23 @@ services:
       start_period: 3s
     restart: unless-stopped
 
+  rabbitmq:
+    image: rabbitmq:3.13
+    # The health check runs as this user. Root would create an unreadable Erlang cookie.
+    user: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: waitwise
+      RABBITMQ_DEFAULT_PASS: waitwise
+    ports:
+      - "5672:5672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_listener", "5672"]
+      interval: 10s
+      timeout: 40s
+      retries: 10
+      start_period: 20s
+    restart: unless-stopped
+
 volumes:
   waitwise-postgres:
   waitwise-postgres-test:
