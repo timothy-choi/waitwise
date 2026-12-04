@@ -5,11 +5,22 @@ Run it as its own process, with Flask stopped:
     python -m waitwise.collector
 
 It reads DATABASE_URL, refreshes a curated set of OpenStreetMap places, and
-stores one current Open-Meteo observation per place. A later milestone can
-call run_collection() from a scheduler. Fictional seed places are not updated.
+stores one current Open-Meteo observation per place. Fictional seed places
+are not updated.
+
+A place refresh is committed when that place row, including its opening hours,
+is saved. Weather is stored afterward and is not a forecast input. When
+RABBITMQ_URL is set, the command publishes place_inputs_refreshed after that
+commit, including when the later weather step fails. A failed place save
+publishes nothing. If publishing fails, the committed rows stay and the
+command exits nonzero. The next collector run saves the place again and
+publishes a new event. When RABBITMQ_URL is unset and no publisher is passed
+in, the command does not publish and its exit status depends only on the
+place and weather steps.
 """
 
 import time
+import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import select
@@ -27,6 +38,7 @@ from waitwise.providers.places import NormalizedPlace
 from waitwise.providers.clients import PlacesClient, WeatherClient
 from waitwise.providers.weather import ATTRIBUTION as WEATHER_ATTRIBUTION
 from waitwise.providers.weather import NormalizedWeather
+from waitwise.publishing import EVENT_PLACE_INPUTS_REFRESHED, PublishError
 from waitwise.worker_log import log_worker_run
 
 
@@ -118,36 +130,44 @@ def upsert_weather_observation(session, place_id: int, reading: NormalizedWeathe
     return "existing"
 
 
-def run_collection(places_client=None, weather_client=None) -> int:
+def run_collection(places_client=None, weather_client=None, publisher=None) -> int:
     """Refresh curated places and weather. Returns 0 only when every step works.
 
     The clients default to the live Overpass and Open-Meteo clients. Tests pass
-    substitutes here; the command-line entry point does not.
+    substitutes here; the command-line entry point does not. publisher is used
+    only when the caller passes one. The command-line entry point passes a
+    RabbitMQ publisher when RABBITMQ_URL is set.
     """
     from waitwise import create_app
 
     started = time.perf_counter()
     try:
-        app = create_app()
-    except RuntimeError as exc:
-        print(f"FAIL setup: {_public_error(exc)}")
-        print("status: failed")
-        _log_collector(started, "failed", _collector_counts())
-        return 1
+        try:
+            app = create_app()
+        except RuntimeError as exc:
+            print(f"FAIL setup: {_public_error(exc)}")
+            print("status: failed")
+            _log_collector(started, "failed", _collector_counts())
+            return 1
 
-    with app.app_context():
-        return _collect(
-            places_client or PlacesClient(),
-            weather_client or WeatherClient(),
-            started,
-        )
+        with app.app_context():
+            return _collect(
+                places_client or PlacesClient(),
+                weather_client or WeatherClient(),
+                started,
+                publisher,
+            )
+    finally:
+        _close_publisher(publisher)
 
 
 def main() -> int:
-    return run_collection()
+    from waitwise.publishing import publisher_from_environment
+
+    return run_collection(publisher=publisher_from_environment())
 
 
-def _collect(places_client, weather_client, started: float) -> int:
+def _collect(places_client, weather_client, started: float, publisher=None) -> int:
     print("WaitWise collector")
     print(f"Started at {_utcnow().isoformat()}")
     print(f"Places: {PLACE_ATTRIBUTION} via {PLACE_PROVIDER}")
@@ -208,6 +228,7 @@ def _collect(places_client, weather_client, started: float) -> int:
             continue
         saved.append((place_id, record))
         print(f"OK place {record.provider_id} {record.name} ({note})")
+        _publish_refresh(publisher, place_id, record.provider_id, failures)
 
     weather_inserted = 0
     weather_existing = 0
@@ -270,6 +291,46 @@ def _collect(places_client, weather_client, started: float) -> int:
     print("status: ok")
     _log_collector(started, "ok", counts)
     return 0
+
+
+def _publish_refresh(publisher, place_id: int, provider_id: str, failures: list[str]) -> None:
+    """Publish one committed place refresh. A failure leaves the commit in place."""
+    if publisher is None:
+        return
+    event_id = str(uuid.uuid4())
+    refreshed_at = _utcnow().isoformat()
+    payload = {
+        "event": EVENT_PLACE_INPUTS_REFRESHED,
+        "event_id": event_id,
+        "place_id": place_id,
+        "refreshed_at": refreshed_at,
+    }
+    try:
+        publisher.publish(EVENT_PLACE_INPUTS_REFRESHED, payload)
+    except Exception as exc:
+        detail = str(exc) if isinstance(exc, PublishError) else exc.__class__.__name__
+        message = f"FAIL publish place {provider_id}: {detail}"
+        failures.append(message)
+        print(message)
+        print(
+            "The place refresh stayed committed. "
+            "The next collector run publishes a new event for that place."
+        )
+        return
+    print(
+        "published place_inputs_refreshed "
+        f"event_id={event_id} place_id={place_id} refreshed_at={refreshed_at}"
+    )
+
+
+def _close_publisher(publisher) -> None:
+    close = getattr(publisher, "close", None)
+    if close is None:
+        return
+    try:
+        close()
+    except Exception:
+        return
 
 
 def _collector_counts() -> dict[str, int]:
