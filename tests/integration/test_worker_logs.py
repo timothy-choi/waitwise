@@ -4,6 +4,8 @@ import json
 from datetime import datetime, timezone
 
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 
 from tests.doubles import PlacesClientMock, WeatherClientMock
 from tests.integration.fixtures import curated_elements, weather_reading
@@ -137,3 +139,41 @@ def test_analyzer_partial_failure_stays_visible(app, capsys):
     assert record["counts"]["forecasts_stored"] == 1
     assert record["counts"]["insufficient_history"] == 1
     assert record["counts"]["failures"] == 1
+
+
+def test_analyzer_database_error_after_commit_is_partial(app, monkeypatch, capsys):
+    _add_place(app, slug="blue-bottle", name="Blue Bottle", time_zone="America/Los_Angeles")
+    _add_place(app, slug="pike-place", name="Pike Place", time_zone="America/Los_Angeles")
+    original = Session.commit
+
+    def commit(self, *args, **kwargs):
+        commit.calls += 1
+        if commit.calls > 1:
+            raise OperationalError(
+                "INSERT",
+                {},
+                Exception("postgresql://waitwise:super-secret-password@db.internal:5432/waitwise"),
+            )
+        return original(self, *args, **kwargs)
+
+    commit.calls = 0
+    monkeypatch.setattr(Session, "commit", commit)
+
+    with app.app_context():
+        code = run_analyzer(now=NOW)
+
+    assert code == 1
+    captured = capsys.readouterr()
+    output = captured.out
+    assert "status: failed" in output
+    assert "super-secret-password" not in output
+    assert "super-secret-password" not in captured.err
+    assert "db.internal" not in output
+    record = _completion(output, "analyzer")
+    assert record["outcome"] == "partial"
+    assert record["counts"]["forecasts_stored"] == 1
+    assert record["counts"]["failures"] == 1
+    with app.app_context():
+        stored = db.session.scalars(select(Forecast)).all()
+        assert len(stored) == 1
+        db.session.remove()

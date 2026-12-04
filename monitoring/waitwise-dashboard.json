@@ -32,13 +32,14 @@
         "defaults": {"max": 1, "min": 0, "unit": "percentunit"},
         "overrides": []
       },
+      "description": "Share of requests whose status class is 5xx. The value is 0% when request samples exist and none are 5xx. The panel has no data when the request series itself is missing.",
       "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
       "id": 2,
       "options": {"legend": {"displayMode": "list", "placement": "bottom"}},
       "targets": [
         {
           "datasource": {"type": "prometheus", "uid": "${datasource}"},
-          "expr": "sum(rate(waitwise_http_request_errors_total[5m])) / clamp_min(sum(rate(waitwise_http_requests_total[5m])), 1e-9)",
+          "expr": "(sum(rate(waitwise_http_requests_total{status_class=\"5xx\"}[5m])) or sum(rate(waitwise_http_requests_total[5m])) * 0) / clamp_min(sum(rate(waitwise_http_requests_total[5m])), 1e-9)",
           "legendFormat": "5xx rate",
           "refId": "A"
         }
