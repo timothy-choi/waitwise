@@ -44,8 +44,11 @@ def run_analyzer(now: datetime | None = None, started_perf: float | None = None)
         places = db.session.scalars(select(Place).order_by(Place.id.asc())).all()
     except SQLAlchemyError as exc:
         return _database_failure(started, counts, exc)
+    # Commit and rollback expire ORM attributes. Keep the log fields as plain
+    # values so a later database outage cannot reload them.
+    labels = [(place.id, place.name) for place in places]
     counts["places"] = len(places)
-    for place in places:
+    for place, (place_id, place_name) in zip(places, labels, strict=True):
         try:
             result = _forecast_place(place, generated_at)
             _save_forecast(place, generated_at, result)
@@ -53,11 +56,11 @@ def run_analyzer(now: datetime | None = None, started_perf: float | None = None)
         except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
             _rollback()
             counts["failures"] += 1
-            print(f"FAIL place {place.id} {place.name}: {exc}")
+            print(f"FAIL place {place_id} {place_name}: {exc}")
             continue
         except SQLAlchemyError as exc:
             counts["failures"] += 1
-            return _database_failure(started, counts, exc, place)
+            return _database_failure(started, counts, exc, place_id, place_name)
         counts["forecasts_stored"] += 1
         if result.available and result.recommended is not None:
             counts["available"] += 1
@@ -65,7 +68,7 @@ def run_analyzer(now: datetime | None = None, started_perf: float | None = None)
             counts["unavailable"] += 1
             if result.reason == "insufficient_history":
                 counts["insufficient_history"] += 1
-        _print_place(place, result)
+        _print_place(place_id, place_name, result)
     try:
         forecast_count = db.session.scalar(select(func.count()).select_from(Forecast))
     except SQLAlchemyError as exc:
@@ -84,14 +87,20 @@ def run_analyzer(now: datetime | None = None, started_perf: float | None = None)
     return 0
 
 
-def _database_failure(started: float, counts: dict[str, int], exc: SQLAlchemyError, place: Place | None = None) -> int:
+def _database_failure(
+    started: float,
+    counts: dict[str, int],
+    exc: SQLAlchemyError,
+    place_id: int | None = None,
+    place_name: str | None = None,
+) -> int:
     """Stop after a database error. One completion line, and no connection details."""
     _rollback()
     outcome = "partial" if counts["forecasts_stored"] else "failed"
-    if place is None:
+    if place_id is None:
         print(f"FAIL database: {_safe_db_error(exc)}")
     else:
-        print(f"FAIL place {place.id} {place.name}: {_safe_db_error(exc)}")
+        print(f"FAIL place {place_id} {place_name}: {_safe_db_error(exc)}")
     print("status: failed")
     _log_analyzer(started, outcome, counts)
     return 1
@@ -168,15 +177,15 @@ def _save_forecast(place: Place, generated_at: datetime, result) -> None:
     row.bucket = None
 
 
-def _print_place(place: Place, result) -> None:
+def _print_place(place_id: int, place_name: str, result) -> None:
     if not result.available or result.recommended is None:
-        print(f"place {place.id} {place.name}: unavailable {result.reason}")
+        print(f"place {place_id} {place_name}: unavailable {result.reason}")
         return
     slot = result.recommended
     window = f"{slot.start.isoformat()}–{slot.end.isoformat()}"
     demo = " demo_data" if result.uses_demo_data else ""
     print(
-        f"place {place.id} {place.name}: recommended {window} "
+        f"place {place_id} {place_name}: recommended {window} "
         f"wait {slot.minutes:g} minutes samples {slot.sample_count} "
         f"bucket {slot.bucket}{demo}"
     )

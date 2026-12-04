@@ -42,21 +42,23 @@ def _completion(output: str, worker: str) -> dict:
     return matches[0]
 
 
-def _add_place(app, *, slug: str, name: str, time_zone: str) -> None:
+def _add_place(app, *, slug: str, name: str, time_zone: str) -> int:
     with app.app_context():
-        db.session.add(
-            Place(
-                slug=slug,
-                name=name,
-                category="Cafe",
-                time_zone=time_zone,
-                opening_hours=HOURS,
-                is_demo=False,
-                created_at=NOW,
-            )
+        place = Place(
+            slug=slug,
+            name=name,
+            category="Cafe",
+            time_zone=time_zone,
+            opening_hours=HOURS,
+            is_demo=False,
+            created_at=NOW,
         )
+        db.session.add(place)
+        db.session.flush()
+        place_id = place.id
         db.session.commit()
         db.session.remove()
+        return place_id
 
 
 def test_collector_success_log(capsys):
@@ -143,8 +145,13 @@ def test_analyzer_partial_failure_stays_visible(app, capsys):
 
 def test_analyzer_database_error_after_commit_is_partial(app, monkeypatch, capsys):
     _add_place(app, slug="blue-bottle", name="Blue Bottle", time_zone="America/Los_Angeles")
-    _add_place(app, slug="pike-place", name="Pike Place", time_zone="America/Los_Angeles")
-    original = Session.commit
+    failed_place_id = _add_place(
+        app, slug="pike-place", name="Pike Place", time_zone="America/Los_Angeles"
+    )
+    original_commit = Session.commit
+    original_execute = Session.execute
+    original_rollback = Session.rollback
+    database_down = False
 
     def commit(self, *args, **kwargs):
         commit.calls += 1
@@ -154,10 +161,28 @@ def test_analyzer_database_error_after_commit_is_partial(app, monkeypatch, capsy
                 {},
                 Exception("postgresql://waitwise:super-secret-password@db.internal:5432/waitwise"),
             )
-        return original(self, *args, **kwargs)
+        return original_commit(self, *args, **kwargs)
+
+    def rollback(self, *args, **kwargs):
+        nonlocal database_down
+        result = original_rollback(self, *args, **kwargs)
+        if commit.calls > 1:
+            database_down = True
+        return result
+
+    def execute(self, *args, **kwargs):
+        if database_down:
+            raise OperationalError(
+                "SELECT",
+                {},
+                Exception("postgresql://waitwise:super-secret-password@db.internal:5432/waitwise"),
+            )
+        return original_execute(self, *args, **kwargs)
 
     commit.calls = 0
     monkeypatch.setattr(Session, "commit", commit)
+    monkeypatch.setattr(Session, "rollback", rollback)
+    monkeypatch.setattr(Session, "execute", execute)
 
     with app.app_context():
         code = run_analyzer(now=NOW)
@@ -165,6 +190,7 @@ def test_analyzer_database_error_after_commit_is_partial(app, monkeypatch, capsy
     assert code == 1
     captured = capsys.readouterr()
     output = captured.out
+    assert f"FAIL place {failed_place_id} Pike Place: OperationalError" in output
     assert "status: failed" in output
     assert "super-secret-password" not in output
     assert "super-secret-password" not in captured.err
@@ -173,6 +199,7 @@ def test_analyzer_database_error_after_commit_is_partial(app, monkeypatch, capsy
     assert record["outcome"] == "partial"
     assert record["counts"]["forecasts_stored"] == 1
     assert record["counts"]["failures"] == 1
+    database_down = False
     with app.app_context():
         stored = db.session.scalars(select(Forecast)).all()
         assert len(stored) == 1
