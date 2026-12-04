@@ -297,14 +297,14 @@ heroku addons:create scheduler:standard -a YOUR-APP-NAME
 heroku addons:open scheduler -a YOUR-APP-NAME
 ```
 
-Use these commands as two jobs:
+Use these commands as two jobs. Each job is a separate one-off process, not part of the web dyno:
 
 ```text
 python -m waitwise.collector
 python -m waitwise.analyzer
 ```
 
-Run the collector on its own schedule, for example once a day. Run the analyzer on its own schedule, for example once an hour. A saved demo recommendation disappears from the page after its arrival window starts, even though the row is still in PostgreSQL. Before grading, run the analyzer once by hand so the demo windows are in the future.
+Schedule the collector daily and the analyzer hourly. A saved demo recommendation disappears from the page after its arrival window starts, even though the row is still in PostgreSQL. Before grading, run the analyzer once by hand so the demo windows are in the future. Each run prints its usual status line and one JSON completion record. See Production monitoring for how to tell a failed run from a missed run.
 
 Get the app's Web URL from `heroku apps:info -a YOUR-APP-NAME`. Set `BASE_URL` to that URL with no trailing slash. Heroku CLI commands keep using `YOUR-APP-NAME`.
 
@@ -343,6 +343,65 @@ source .env
 set +a
 gunicorn "waitwise:create_app()" --bind 127.0.0.1:8000
 ```
+
+## Production monitoring
+
+`GET /healthz` runs `SELECT 1`. It returns `{"status":"ok"}` with HTTP 200 when PostgreSQL answers, and `{"status":"unavailable"}` with HTTP 503 when it does not. The body does not include connection details or exception text. An external uptime check calls this URL directly. It does not depend on Grafana Alloy.
+
+The web process records Prometheus request volume, server errors, and duration. Labels are the HTTP method, the Flask route template, and the status class (`2xx`, `4xx`, `5xx`). Place ids, raw paths, query strings, and report bodies are not labels. Requests to `/metrics` are left out of those series, so scrapes do not appear in the traffic charts.
+
+`GET /metrics` serves the series. In production, set a dedicated scrape credential and send it as a bearer token:
+
+```bash
+heroku config:set WAITWISE_METRICS_TOKEN="$(openssl rand -hex 32)" -a YOUR-APP-NAME
+```
+
+Do not commit the token. The endpoint rejects a missing, wrong, or query-string token, and it also rejects every request when `WAITWISE_METRICS_TOKEN` is unset. The Procfile starts Gunicorn without `--workers`, so Gunicorn uses its default of one sync worker. The metrics live in that process. Do not raise the worker count without adding Prometheus multiprocess mode, or a scrape would see only one worker's series.
+
+`monitoring/config.alloy` scrapes the production endpoint over HTTPS and forwards samples to Grafana Cloud with Prometheus remote write. Copy the token set above into `WAITWISE_METRICS_TOKEN`. `WAITWISE_METRICS_ADDRESS` is the Web hostname plus `:443`, with no scheme. The Grafana Cloud Prometheus page supplies the remote-write URL, username, and password. Run Alloy locally for the initial check. Do not add an Alloy dyno:
+
+```bash
+export WAITWISE_METRICS_ADDRESS="the-web-host-from-apps-info:443"
+export WAITWISE_METRICS_TOKEN="the-token-set-on-the-app"
+export GRAFANA_CLOUD_REMOTE_WRITE_URL="https://prometheus-example.grafana.net/api/prom/push"
+export GRAFANA_CLOUD_REMOTE_WRITE_USERNAME="the-instance-id"
+export GRAFANA_CLOUD_REMOTE_WRITE_PASSWORD="the-cloud-access-policy-token"
+alloy run --server.http.listen-addr=127.0.0.1:12345 monitoring/config.alloy
+```
+
+Samples reach Grafana only while this process is running. Stopping Alloy stops new samples; it does not stop the web dyno or the uptime check. Import `monitoring/waitwise-dashboard.json` and choose the Grafana Cloud Prometheus data source. The panels are request volume, 5xx error rate, and p95 latency.
+
+For the uptime check, add an HTTPS monitor outside Heroku and outside Alloy, such as Grafana Cloud Synthetic Monitoring or another external checker. Point it at `$BASE_URL/healthz`, expect HTTP 200, and expect the body to contain `"status":"ok"`. A one-minute or five-minute interval is enough. Do not point it at `/metrics`.
+
+The collector and analyzer each print one JSON completion line after their existing status line. The fields are `timestamp` in UTC, `worker` (`collector` or `analyzer`), `outcome` (`ok`, `partial`, or `failed`), `duration_seconds`, and `counts`. Collector counts are `places_saved`, `weather_inserted`, `weather_existing`, and `failures`. Analyzer counts are `places`, `forecasts_stored`, `available`, `unavailable`, `insufficient_history`, and `failures`. An analyzer run that stores `insufficient_history` still exits 0 with outcome `ok`. A partial run stores some rows, exits 1, keeps the existing `status: failed` or `status: partial` line, and sets outcome `partial`.
+
+Find the latest completion for each worker with:
+
+```bash
+heroku logs -n 1500 -a YOUR-APP-NAME | grep '"worker":"collector"'
+heroku logs -n 1500 -a YOUR-APP-NAME | grep '"worker":"analyzer"'
+```
+
+The last successful run is the newest line whose outcome is `ok`. A failed run is a line with outcome `failed` or `partial`; the process also exited 1. A missed run has no completion line for that interval. The web process can still be healthy, because the workers are separate Scheduler commands.
+
+This checks freshness while `/healthz` is healthy. A current analyzer line within the last hour means the hourly job ran. No analyzer line for several hours means the job was missed. A newest line with outcome `failed` or `partial` means the job ran and did not fully succeed:
+
+```bash
+curl -fsS "$BASE_URL/healthz"
+heroku logs -n 1500 -a YOUR-APP-NAME | grep '"worker":"analyzer"'
+```
+
+### After the reviewed commit is deployed
+
+These steps need the Heroku app, the scrape token, and Grafana Cloud. They are not part of the local test run.
+
+1. Deploy the reviewed commit by hand: `git push heroku <reviewed-commit>:main`.
+2. Set `WAITWISE_METRICS_TOKEN` with the `heroku config:set` command above.
+3. Start Alloy locally with the five environment variables.
+4. Generate normal traffic: `curl -fsS "$BASE_URL/"` and `curl -fsS "$BASE_URL/places/1"`.
+5. Import the dashboard and confirm the request, error, and latency panels show the Heroku series.
+6. Save the external uptime result for `$BASE_URL/healthz` and the collector and analyzer completion lines from `heroku logs`.
+7. Run the freshness check above and keep the `/healthz` response next to the newest analyzer line.
 
 ## Data stored for later milestones
 

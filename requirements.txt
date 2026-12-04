@@ -8,3 +8,4 @@ python-dotenv==1.2.4
 Jinja2==3.1.6
 requests==2.34.2
 gunicorn==27.0.1
+prometheus-client==0.26.0

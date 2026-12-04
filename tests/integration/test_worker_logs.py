@@ -1,0 +1,139 @@
+"""Collector and analyzer completion logs keep the existing exit codes."""
+
+import json
+from datetime import datetime, timezone
+
+from sqlalchemy import select
+
+from tests.doubles import PlacesClientMock, WeatherClientMock
+from tests.integration.fixtures import curated_elements, weather_reading
+from waitwise.analyzer import run_analyzer
+from waitwise.collector import run_collection
+from waitwise.models import Forecast, Place, db
+from waitwise.providers.http import ProviderError
+from waitwise.providers.places import CURATED_PLACES
+
+NOW = datetime(2026, 12, 3, 0, 0, tzinfo=timezone.utc)
+HOURS = {
+    day: [["00:00", "24:00"]]
+    for day in (
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    )
+}
+
+
+def _completion(output: str, worker: str) -> dict:
+    matches = []
+    for line in output.splitlines():
+        if not line.startswith("{"):
+            continue
+        payload = json.loads(line)
+        if payload.get("worker") == worker:
+            matches.append(payload)
+    assert len(matches) == 1
+    return matches[0]
+
+
+def _add_place(app, *, slug: str, name: str, time_zone: str) -> None:
+    with app.app_context():
+        db.session.add(
+            Place(
+                slug=slug,
+                name=name,
+                category="Cafe",
+                time_zone=time_zone,
+                opening_hours=HOURS,
+                is_demo=False,
+                created_at=NOW,
+            )
+        )
+        db.session.commit()
+        db.session.remove()
+
+
+def test_collector_success_log(capsys):
+    code = run_collection(
+        places_client=PlacesClientMock(curated_elements()),
+        weather_client=WeatherClientMock(reading=weather_reading()),
+    )
+
+    assert code == 0
+    output = capsys.readouterr().out
+    assert "status: ok" in output
+    record = _completion(output, "collector")
+    assert record["outcome"] == "ok"
+    assert record["timestamp"].endswith("+00:00")
+    assert record["duration_seconds"] >= 0
+    assert record["counts"]["places_saved"] == len(CURATED_PLACES)
+    assert record["counts"]["weather_inserted"] == len(CURATED_PLACES)
+    assert record["counts"]["failures"] == 0
+
+
+def test_collector_partial_and_failed_logs(capsys):
+    partial = run_collection(
+        places_client=PlacesClientMock(curated_elements()),
+        weather_client=WeatherClientMock(error=ProviderError("Open-Meteo", "request timed out")),
+    )
+    partial_output = capsys.readouterr().out
+    assert partial == 1
+    assert "status: partial" in partial_output
+    partial_record = _completion(partial_output, "collector")
+    assert partial_record["outcome"] == "partial"
+    assert partial_record["counts"]["places_saved"] == len(CURATED_PLACES)
+    assert partial_record["counts"]["failures"] == len(CURATED_PLACES)
+
+    failed = run_collection(
+        places_client=PlacesClientMock(error=ProviderError("Overpass", "every endpoint failed: mock")),
+        weather_client=WeatherClientMock(reading=weather_reading()),
+    )
+    failed_output = capsys.readouterr().out
+    assert failed == 1
+    assert "status: failed" in failed_output
+    failed_record = _completion(failed_output, "collector")
+    assert failed_record["outcome"] == "failed"
+    assert failed_record["counts"]["places_saved"] == 0
+    assert failed_record["counts"]["failures"] == 0
+
+
+def test_analyzer_insufficient_history_is_a_successful_run(app, capsys):
+    _add_place(app, slug="blue-bottle", name="Blue Bottle", time_zone="America/Los_Angeles")
+
+    with app.app_context():
+        code = run_analyzer(now=NOW)
+
+    assert code == 0
+    output = capsys.readouterr().out
+    assert "status: ok" in output
+    record = _completion(output, "analyzer")
+    assert record["outcome"] == "ok"
+    assert record["counts"]["forecasts_stored"] == 1
+    assert record["counts"]["insufficient_history"] == 1
+    assert record["counts"]["failures"] == 0
+    with app.app_context():
+        forecast = db.session.scalar(select(Forecast))
+        assert forecast.available is False
+        assert forecast.unavailable_reason == "insufficient_history"
+        db.session.remove()
+
+
+def test_analyzer_partial_failure_stays_visible(app, capsys):
+    _add_place(app, slug="blue-bottle", name="Blue Bottle", time_zone="America/Los_Angeles")
+    _add_place(app, slug="bad-zone", name="Bad Zone", time_zone="Not/AZone")
+
+    with app.app_context():
+        code = run_analyzer(now=NOW)
+
+    assert code == 1
+    output = capsys.readouterr().out
+    assert "status: failed" in output
+    record = _completion(output, "analyzer")
+    assert record["outcome"] == "partial"
+    assert record["counts"]["forecasts_stored"] == 1
+    assert record["counts"]["insufficient_history"] == 1
+    assert record["counts"]["failures"] == 1

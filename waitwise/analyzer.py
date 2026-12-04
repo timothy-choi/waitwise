@@ -5,6 +5,7 @@ uses DATABASE_URL, replaces the current forecast for every place, and saves
 an unavailable result when a place has no eligible arrival window.
 """
 
+import time
 from datetime import datetime, timezone
 
 from sqlalchemy import func, select
@@ -12,29 +13,34 @@ from zoneinfo import ZoneInfoNotFoundError
 
 from waitwise.forecast import ObservedWait, build_forecast, slot_records
 from waitwise.models import Forecast, Place, WaitReport, db
+from waitwise.worker_log import log_worker_run
 
 
 def main() -> int:
     from waitwise import create_app
 
+    started = time.perf_counter()
     try:
         app = create_app()
     except RuntimeError as exc:
         print(f"FAIL setup: {exc}")
         print("status: failed")
+        _log_analyzer(started, "failed", _analyzer_counts())
         return 1
 
     with app.app_context():
-        return run_analyzer()
+        return run_analyzer(started_perf=started)
 
 
-def run_analyzer(now: datetime | None = None) -> int:
+def run_analyzer(now: datetime | None = None, started_perf: float | None = None) -> int:
     """Replace each place's forecast. The clock defaults to the current UTC time."""
+    started = time.perf_counter() if started_perf is None else started_perf
     generated_at = now or datetime.now(timezone.utc)
     print("WaitWise analyzer")
     print(f"generated_at: {generated_at.isoformat()}")
+    counts = _analyzer_counts()
     places = db.session.scalars(select(Place).order_by(Place.id.asc())).all()
-    failures = 0
+    counts["places"] = len(places)
     for place in places:
         try:
             result = _forecast_place(place, generated_at)
@@ -42,17 +48,45 @@ def run_analyzer(now: datetime | None = None) -> int:
             db.session.commit()
         except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
             db.session.rollback()
-            failures += 1
+            counts["failures"] += 1
             print(f"FAIL place {place.id} {place.name}: {exc}")
             continue
+        counts["forecasts_stored"] += 1
+        if result.available and result.recommended is not None:
+            counts["available"] += 1
+        else:
+            counts["unavailable"] += 1
+            if result.reason == "insufficient_history":
+                counts["insufficient_history"] += 1
         _print_place(place, result)
     forecast_count = db.session.scalar(select(func.count()).select_from(Forecast))
     print(f"forecasts: {forecast_count}")
-    if failures:
+    if counts["failures"] and counts["forecasts_stored"]:
         print("status: failed")
+        _log_analyzer(started, "partial", counts)
+        return 1
+    if counts["failures"]:
+        print("status: failed")
+        _log_analyzer(started, "failed", counts)
         return 1
     print("status: ok")
+    _log_analyzer(started, "ok", counts)
     return 0
+
+
+def _analyzer_counts() -> dict[str, int]:
+    return {
+        "places": 0,
+        "forecasts_stored": 0,
+        "available": 0,
+        "unavailable": 0,
+        "insufficient_history": 0,
+        "failures": 0,
+    }
+
+
+def _log_analyzer(started: float, outcome: str, counts: dict[str, int]) -> None:
+    log_worker_run(worker="analyzer", outcome=outcome, started_perf=started, counts=counts)
 
 
 def _forecast_place(place: Place, now: datetime):
