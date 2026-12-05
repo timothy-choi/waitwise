@@ -1,13 +1,16 @@
 """Geocoding adapter for a submitted city, neighborhood, or postal code.
 
-Location search stays off until NOMINATIM_URL names a Nominatim-compatible
-search endpoint. There is no implicit public URL. The public Nominatim
-service (https://operations.osmfoundation.org/policies/nominatim/) allows
-at most one request per second, requires an identifying User-Agent, requires
-visible attribution, and requires cached results. When that host is selected,
-every geocoder instance in this process shares that limit. Autocomplete and
-bulk lookup are forbidden, so this client runs only when a search is
-submitted. Results are © OpenStreetMap contributors, ODbL.
+Location search stays off until a deployment selects a provider. Set
+GEOCODER_PROVIDER=locationiq and LOCATIONIQ_API_KEY to use LocationIQ, or
+set NOMINATIM_URL to keep the Nominatim adapter for an explicit deployment.
+There is no implicit public URL. The LocationIQ key stays in the request
+from this server and is not written to logs or error text. The public
+Nominatim service (https://operations.osmfoundation.org/policies/nominatim/)
+allows at most one request per second. When that host is selected, every
+Nominatim instance in this process shares that limit. Autocomplete and bulk
+lookup are forbidden, so a client runs only when a search is submitted.
+Venue data remains © OpenStreetMap contributors, ODbL. LocationIQ results
+are credited with a Search by LocationIQ.com link.
 """
 
 from dataclasses import dataclass
@@ -21,6 +24,9 @@ from waitwise.providers.http import ProviderError, request_json
 
 PUBLIC_NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 PUBLIC_NOMINATIM_HOST = "nominatim.openstreetmap.org"
+LOCATIONIQ_URL = "https://us1.locationiq.com/v1/search"
+LOCATIONIQ_ATTRIBUTION_LABEL = "Search by LocationIQ.com"
+LOCATIONIQ_ATTRIBUTION_URL = "https://locationiq.com"
 GEOCODE_RESULT_LIMIT = 5
 CACHE_TTL_SECONDS = 600
 MIN_INTERVAL_SECONDS = 1.0
@@ -40,12 +46,27 @@ class GeocodeHit:
 
 
 class GeocoderNotConfigured(Exception):
-    """NOMINATIM_URL is empty, so location search cannot call a provider."""
+    """No geocoder is selected, or the selected provider is missing its setting."""
 
 
 def nominatim_url() -> str:
     """Return the configured search URL, or an empty string when unset."""
     return os.environ.get("NOMINATIM_URL", "").strip()
+
+
+def locationiq_api_key() -> str:
+    """Return the server-side LocationIQ key, or an empty string when unset."""
+    return os.environ.get("LOCATIONIQ_API_KEY", "").strip()
+
+
+def geocoder_from_environment():
+    """Build the configured geocoder. An unset provider does not call the network."""
+    provider = os.environ.get("GEOCODER_PROVIDER", "").strip().casefold()
+    if provider == "locationiq":
+        return LocationIQGeocoder()
+    if provider in {"", "nominatim"}:
+        return NominatimGeocoder()
+    return NominatimGeocoder(url="")
 
 
 def is_public_nominatim(url: str) -> bool:
@@ -101,6 +122,67 @@ class NominatimGeocoder:
             },
             allow_list=True,
         )
+
+
+class LocationIQGeocoder:
+    """Look up a location through LocationIQ. The key stays on the server."""
+
+    attribution_label = LOCATIONIQ_ATTRIBUTION_LABEL
+    attribution_url = LOCATIONIQ_ATTRIBUTION_URL
+
+    def __init__(self, *, api_key=None, fetch=None, cache=None):
+        self.api_key = locationiq_api_key() if api_key is None else api_key
+        self.fetch = fetch
+        self.cache = cache or TtlCache(CACHE_TTL_SECONDS)
+        self.url = LOCATIONIQ_URL
+
+    def geocode(self, query: str) -> list[GeocodeHit]:
+        key = " ".join(query.split()).casefold()
+        if not key:
+            return []
+        cached = self.cache.get(key)
+        if cached is not None:
+            return list(cached)
+        payload = self._load(query)
+        hits = parse_locationiq_results(payload)
+        self.cache.set(key, hits)
+        return list(hits)
+
+    def _load(self, query: str):
+        if self.fetch is not None:
+            return self.fetch(query)
+        if not self.api_key:
+            raise GeocoderNotConfigured(
+                "Location search needs LOCATIONIQ_API_KEY when GEOCODER_PROVIDER is locationiq."
+            )
+        return request_json(
+            "GET",
+            self.url,
+            provider="LocationIQ",
+            params={
+                "key": self.api_key,
+                "q": query,
+                "format": "json",
+                "addressdetails": "1",
+                "limit": str(GEOCODE_RESULT_LIMIT),
+            },
+            allow_list=True,
+            empty_status_codes=(404,),
+            redact=(self.api_key,),
+        )
+
+
+def parse_locationiq_results(payload) -> list[GeocodeHit]:
+    """Parse a LocationIQ search body with the Nominatim result parser."""
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, str) and "unable to geocode" in error.casefold():
+            return []
+        raise ProviderError("LocationIQ", "response was not a JSON array")
+    try:
+        return parse_nominatim_results(payload)
+    except ProviderError:
+        raise ProviderError("LocationIQ", "response was not a JSON array") from None
 
 
 def _pace_public_nominatim(clock, min_interval: float) -> None:

@@ -14,7 +14,7 @@
 
   {% if result.status == 'unconfigured' %}
     <h1>Location search is not configured</h1>
-    <p class="empty" role="status">Location search needs a geocoding provider. Set NOMINATIM_URL to a Nominatim-compatible search URL. Saved places and the demo directory remain available.</p>
+    <p class="empty" role="status">Location search is off until a provider is selected. Set GEOCODER_PROVIDER to locationiq and set LOCATIONIQ_API_KEY, or set NOMINATIM_URL to a Nominatim-compatible search URL. Saved places and the demo directory remain available.</p>
   {% elif result.status == 'unknown' %}
     <h1>Unknown location</h1>
     <p class="empty" role="status">No location matched “{{ result.location }}”. Try a city, neighborhood, or postal code, and include the region or country when the name is used in more than one place.</p>
@@ -53,6 +53,10 @@
   {% else %}
     <h1>Find a place</h1>
     <p>Enter a city, neighborhood, or postal code to see nearby venues.</p>
+  {% endif %}
+
+  {% if result.attribution_url and result.attribution_label %}
+    <p class="attribution"><a href="{{ result.attribution_url }}">{{ result.attribution_label }}</a></p>
   {% endif %}
 
   {% if result.area_label and result.status in ['empty', 'filtered', 'results'] %}

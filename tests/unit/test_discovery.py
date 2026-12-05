@@ -4,14 +4,19 @@ These tests do not call Nominatim, Overpass, or Open-Meteo.
 """
 
 import pytest
+import requests
 
 from waitwise.providers import geocoding as geocoding_module
 from waitwise.providers.cache import TtlCache
 from waitwise.providers.geocoding import (
     CACHE_TTL_SECONDS,
+    LOCATIONIQ_URL,
     PUBLIC_NOMINATIM_URL,
     GeocoderNotConfigured,
+    LocationIQGeocoder,
     NominatimGeocoder,
+    geocoder_from_environment,
+    parse_locationiq_results,
     parse_nominatim_results,
 )
 from waitwise.providers.http import ProviderError, request_json
@@ -252,6 +257,110 @@ def test_time_zone_resolver_uses_an_injected_lookup_and_the_local_dataset():
     live = TimeZoneResolver()
     assert live.zone_name(52.52, 13.405) == "Europe/Berlin"
     assert live.zone_name(35.0116, 135.7681) == "Asia/Tokyo"
+
+
+def test_locationiq_parses_a_successful_response(monkeypatch):
+    seen = {}
+
+    def fake_request(method, url, *, provider, params, allow_list, empty_status_codes, redact):
+        seen.update(
+            method=method,
+            url=url,
+            provider=provider,
+            params=dict(params),
+            allow_list=allow_list,
+            empty_status_codes=empty_status_codes,
+            redact=redact,
+        )
+        return [BERLIN]
+
+    monkeypatch.setattr("waitwise.providers.geocoding.request_json", fake_request)
+    geocoder = LocationIQGeocoder(api_key="test-locationiq-key")
+    hits = geocoder.geocode("Berlin")
+    assert [hit.label for hit in hits] == ["Berlin, Germany"]
+    assert [hit.region for hit in hits] == ["Berlin"]
+    assert seen["method"] == "GET"
+    assert seen["url"] == LOCATIONIQ_URL
+    assert seen["provider"] == "LocationIQ"
+    assert seen["allow_list"] is True
+    assert seen["empty_status_codes"] == (404,)
+    assert seen["params"] == {
+        "key": "test-locationiq-key",
+        "q": "Berlin",
+        "format": "json",
+        "addressdetails": "1",
+        "limit": "5",
+    }
+    assert seen["redact"] == ("test-locationiq-key",)
+    assert "test-locationiq-key" not in hits[0].label
+
+
+def test_locationiq_missing_key_does_not_call_the_network(monkeypatch):
+    monkeypatch.setenv("GEOCODER_PROVIDER", "locationiq")
+    monkeypatch.delenv("LOCATIONIQ_API_KEY", raising=False)
+    called = []
+    monkeypatch.setattr(
+        "waitwise.providers.geocoding.request_json",
+        lambda *args, **kwargs: called.append(args),
+    )
+    geocoder = geocoder_from_environment()
+    assert isinstance(geocoder, LocationIQGeocoder)
+    with pytest.raises(GeocoderNotConfigured):
+        geocoder.geocode("Berlin")
+    assert called == []
+
+
+def test_locationiq_empty_results_rate_limit_and_provider_failure(monkeypatch):
+    payloads = iter([[], {"error": "Unable to geocode"}])
+
+    def fake_request(*args, **kwargs):
+        return next(payloads)
+
+    monkeypatch.setattr("waitwise.providers.geocoding.request_json", fake_request)
+    geocoder = LocationIQGeocoder(api_key="test-locationiq-key")
+    assert geocoder.geocode("Nowhere") == []
+    assert geocoder.geocode("Missing") == []
+    assert parse_locationiq_results({"error": "Unable to geocode"}) == []
+
+    def rate_limit(*args, **kwargs):
+        raise ProviderError("LocationIQ", "rate limited the request", status_code=429)
+
+    monkeypatch.setattr("waitwise.providers.geocoding.request_json", rate_limit)
+    with pytest.raises(ProviderError) as limited:
+        geocoder.geocode("Again")
+    assert limited.value.status_code == 429
+    assert "test-locationiq-key" not in str(limited.value)
+
+    def provider_down(*args, **kwargs):
+        raise ProviderError("LocationIQ", "HTTP 502", status_code=502)
+
+    monkeypatch.setattr("waitwise.providers.geocoding.request_json", provider_down)
+    with pytest.raises(ProviderError) as failed:
+        geocoder.geocode("Later")
+    assert failed.value.status_code == 502
+    assert "test-locationiq-key" not in str(failed.value)
+
+
+def test_provider_errors_keep_a_locationiq_key_out_of_the_message(monkeypatch):
+    secret = "test-locationiq-key"
+
+    def timed_out(*args, **kwargs):
+        raise requests.Timeout(f"timed out for {LOCATIONIQ_URL}?key={secret}&q=Berlin")
+
+    monkeypatch.setattr("waitwise.providers.http.requests.request", timed_out)
+    with pytest.raises(ProviderError) as caught:
+        request_json(
+            "GET",
+            LOCATIONIQ_URL,
+            provider="LocationIQ",
+            params={"key": secret, "q": "Berlin", "format": "json"},
+            allow_list=True,
+            redact=(secret,),
+        )
+    assert str(caught.value) == "LocationIQ: request timed out"
+    assert secret not in str(caught.value)
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__ is True
 
 
 def test_ttl_cache_expires_and_drops_the_oldest_entry():

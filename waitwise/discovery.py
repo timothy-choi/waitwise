@@ -33,20 +33,22 @@ class AreaSearch:
     places: list
     name_query: str
     venue_count: int
+    attribution_label: str | None = None
+    attribution_url: str | None = None
 
 
 def services_for(app):
     """Return the geocoder, venue source, and time-zone resolver for this app.
 
     Tests replace any of the three on app.extensions before a request. The
-    first real request builds the Nominatim, Overpass, and timezonefinder
-    adapters and keeps them for later requests.
+    first real request builds the configured geocoder, Overpass, and
+    timezonefinder adapters and keeps them for later requests.
     """
     geocoder = app.extensions.get("geocoder")
     if geocoder is None:
-        from waitwise.providers.geocoding import NominatimGeocoder
+        from waitwise.providers.geocoding import geocoder_from_environment
 
-        geocoder = app.extensions["geocoder"] = NominatimGeocoder()
+        geocoder = app.extensions["geocoder"] = geocoder_from_environment()
     venues = app.extensions.get("venue_source")
     if venues is None:
         from waitwise.providers.venues import OverpassVenueSource
@@ -75,24 +77,27 @@ def search_area(session, *, location: str, choice_id: str, name_query: str, geoc
     except ProviderError:
         return AreaSearch("unavailable", location_text, None, "", [], [], name_text, 0)
     if not hits:
-        return AreaSearch("unknown", location_text, None, "", [], [], name_text, 0)
+        return _credit(AreaSearch("unknown", location_text, None, "", [], [], name_text, 0), geocoder)
 
     selected = _selected_hit(hits, choice_text)
     if selected is None:
-        return AreaSearch("choices", location_text, None, "", hits, [], name_text, 0)
+        return _credit(AreaSearch("choices", location_text, None, "", hits, [], name_text, 0), geocoder)
 
     try:
         elements = list(venues.nearby(selected.latitude, selected.longitude))
     except ProviderError:
-        return AreaSearch(
-            "unavailable",
-            location_text,
-            selected.label,
-            selected.place_id,
-            [],
-            [],
-            name_text,
-            0,
+        return _credit(
+            AreaSearch(
+                "unavailable",
+                location_text,
+                selected.label,
+                selected.place_id,
+                [],
+                [],
+                name_text,
+                0,
+            ),
+            geocoder,
         )
 
     records = _records_from_elements(elements, time_zones)
@@ -104,16 +109,29 @@ def search_area(session, *, location: str, choice_id: str, name_query: str, geoc
         status = "filtered"
     else:
         status = "results"
-    return AreaSearch(
-        status,
-        location_text,
-        selected.label,
-        selected.place_id,
-        [],
-        places,
-        name_text,
-        len(saved_ids),
+    return _credit(
+        AreaSearch(
+            status,
+            location_text,
+            selected.label,
+            selected.place_id,
+            [],
+            places,
+            name_text,
+            len(saved_ids),
+        ),
+        geocoder,
     )
+
+
+def _credit(result: AreaSearch, geocoder) -> AreaSearch:
+    """Attach a provider attribution link when that geocoder supplied the result."""
+    label = getattr(geocoder, "attribution_label", None)
+    url = getattr(geocoder, "attribution_url", None)
+    if isinstance(label, str) and isinstance(url, str) and label and url.startswith("https://"):
+        result.attribution_label = label
+        result.attribution_url = url
+    return result
 
 
 def clean_text(value: str, limit: int) -> str:

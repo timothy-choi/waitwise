@@ -101,7 +101,7 @@ The homepage accepts a city, neighborhood, or postal code. WaitWise geocodes tha
 
 The page distinguishes these outcomes:
 
-- Location search is not configured: `NOMINATIM_URL` is unset. The page says so and does not call a geocoder. `/demo` and saved place pages still open, and wait reports can still be submitted.
+- Location search is not configured: neither LocationIQ nor a Nominatim URL is selected. The page says so and does not call a geocoder. `/demo` and saved place pages still open, and wait reports can still be submitted.
 - Unknown location: the geocoder returned no match.
 - No matching venues: the area was found and the venue search returned nothing, or the name filter matched nothing.
 - Temporary provider failure: the configured geocoder or Overpass did not answer. Saved place pages still open, and wait reports can still be submitted.
@@ -112,16 +112,42 @@ Browser geolocation is not part of this page.
 
 ### Provider limits
 
-No API key and no paid provider are required.
+Location search is off until Heroku config selects a provider. The Tests job and the deployment smoke check do not set these variables and do not call a geocoder or Overpass.
+
+LocationIQ is the hosted geocoder. These are the config vars for the `waitwise` app:
+
+```bash
+heroku config:set GEOCODER_PROVIDER=locationiq -a waitwise
+heroku config:set LOCATIONIQ_API_KEY=the-key-from-the-LocationIQ-dashboard -a waitwise
+```
+
+`GEOCODER_PROVIDER` must be the value `locationiq`. `LOCATIONIQ_API_KEY` is the key from the LocationIQ dashboard. The app sends it only as the `key` query parameter on `https://us1.locationiq.com/v1/search`, together with `format=json`, `addressdetails=1`, and a limit of 5. The key is not rendered, logged, or copied into an error message. An empty result stays an unknown location. A rate limit or other provider failure shows the temporary-unavailable message and leaves saved places in place. A missing key shows the configuration message and does not call LocationIQ. Pages that show LocationIQ results include a link whose text is `Search by LocationIQ.com` and whose target is `https://locationiq.com`. Do not commit the key.
+
+Nominatim remains available for an explicit deployment. Leave `GEOCODER_PROVIDER` unset, or set it to `nominatim`, and set the search URL:
+
+```bash
+heroku config:unset GEOCODER_PROVIDER -a waitwise
+heroku config:set NOMINATIM_URL=https://nominatim.example/search -a waitwise
+```
+
+The public Nominatim endpoint is `https://nominatim.openstreetmap.org/search`. Use it only with the single web worker already in the Procfile.
+
+To turn location search off again:
+
+```bash
+heroku config:unset GEOCODER_PROVIDER -a waitwise
+heroku config:unset LOCATIONIQ_API_KEY -a waitwise
+heroku config:unset NOMINATIM_URL -a waitwise
+```
 
 Nominatim usage policy: https://operations.osmfoundation.org/policies/nominatim/
 
-- `NOMINATIM_URL` is required before location search calls a provider. Leaving it unset shows a configuration message and does not use an implicit public Nominatim URL.
-- For a public deployment, set `NOMINATIM_URL` to a Nominatim-compatible `/search` endpoint the operator runs, or explicitly to `https://nominatim.openstreetmap.org/search`.
-- When that public host is selected, every geocoder instance in the web process shares one request per second. The Procfile starts one Gunicorn web worker, so the limit covers the app. Do not add web workers while `NOMINATIM_URL` points at that host. Searches run only after a person submits the form. The page does not autocomplete.
+- Leaving the provider unset shows a configuration message and does not use an implicit public Nominatim URL.
+- When `GEOCODER_PROVIDER=locationiq` is set, that choice wins even if `NOMINATIM_URL` is also set.
+- When the public Nominatim host is selected, every Nominatim instance in the web process shares one request per second. The Procfile starts one Gunicorn web worker, so the limit covers the app. Do not add web workers while `NOMINATIM_URL` points at that host. Searches run only after a person submits the form. The page does not autocomplete.
 - Results are cached for 10 minutes. At most 5 choices are shown.
 - The request uses the WaitWise User-Agent. Do not send personal data; the query is the place text from the form.
-- Attribution is © OpenStreetMap contributors under the Open Database License, shown in the page footer. A self-hosted or other compatible Nominatim URL is the configuration to use when the single-worker public limit is not the intended deployment.
+- Venue data stays © OpenStreetMap contributors under the Open Database License, shown in the page footer. A self-hosted or other compatible Nominatim URL is the Nominatim configuration to use when the single-worker public limit is not the intended deployment.
 
 Overpass venue search uses the same interpreters as the collector. `WAITWISE_OVERPASS_URLS` is a comma-separated override. The public `overpass-api.de` instance is aimed at OpenStreetMap community use and discourages interactive website traffic, so each search is one small cached query and the URL list can move to another interpreter.
 

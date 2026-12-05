@@ -27,14 +27,27 @@ def request_json(
     params=None,
     data=None,
     allow_list: bool = False,
+    empty_status_codes=(),
+    redact=(),
 ):
     """Send one request and return a JSON object, or a JSON array when allowed.
 
     Timeouts, rate limits, network errors, and invalid bodies become ProviderError.
     The body is counted as it arrives and rejected before JSON parsing once it
-    passes MAX_RESPONSE_BYTES. Nominatim search returns an array, so that caller
-    sets allow_list. Overpass and Open-Meteo stay on the object-only default.
+    passes MAX_RESPONSE_BYTES. Nominatim and LocationIQ search return an array,
+    so those callers set allow_list. Overpass and Open-Meteo stay on the
+    object-only default. empty_status_codes returns an empty list for a status
+    the caller treats as no matches. redact values are kept out of the error
+    text, and those requests do not chain the underlying HTTP exception.
     """
+    secrets = tuple(value for value in redact if value)
+
+    def fail(message: str, status_code: int | None = None, cause: Exception | None = None):
+        error = ProviderError(provider, _redact_text(message, secrets), status_code=status_code)
+        if cause is not None and not secrets:
+            raise error from cause
+        raise error from None
+
     response = None
     try:
         response = requests.request(
@@ -47,34 +60,41 @@ def request_json(
             allow_redirects=True,
             stream=True,
         )
+        if response.status_code in empty_status_codes:
+            return []
         if response.status_code == 429:
-            raise ProviderError(provider, "rate limited the request", status_code=429)
+            fail("rate limited the request", status_code=429)
         if response.status_code >= 400:
-            raise ProviderError(
-                provider,
-                f"HTTP {response.status_code}",
-                status_code=response.status_code,
-            )
+            fail(f"HTTP {response.status_code}", status_code=response.status_code)
 
         body = _read_bounded_body(response, provider)
         try:
             payload = json.loads(body)
         except ValueError as exc:
-            raise ProviderError(provider, "response was not valid JSON") from exc
+            fail("response was not valid JSON", cause=exc)
         if isinstance(payload, dict):
             return payload
         if allow_list and isinstance(payload, list):
             return payload
-        raise ProviderError(provider, "response was not a JSON object")
+        fail("response was not a JSON object")
+    except ProviderError:
+        raise
     except requests.Timeout as exc:
-        raise ProviderError(provider, "request timed out") from exc
+        fail("request timed out", cause=exc)
     except requests.ConnectionError as exc:
-        raise ProviderError(provider, "network error") from exc
+        fail("network error", cause=exc)
     except requests.RequestException as exc:
-        raise ProviderError(provider, "request failed") from exc
+        fail("request failed", cause=exc)
     finally:
         if response is not None:
             response.close()
+
+
+def _redact_text(message: str, secrets: tuple[str, ...]) -> str:
+    cleaned = message
+    for secret in secrets:
+        cleaned = cleaned.replace(secret, "[redacted]")
+    return cleaned
 
 
 def _read_bounded_body(response: requests.Response, provider: str) -> bytes:

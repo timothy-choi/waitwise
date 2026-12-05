@@ -547,6 +547,8 @@ def test_venue_11_is_selected_after_the_first_ten_fail(app):
 
 def test_location_search_without_a_provider_url_stays_usable(app, client, monkeypatch):
     monkeypatch.delenv("NOMINATIM_URL", raising=False)
+    monkeypatch.delenv("GEOCODER_PROVIDER", raising=False)
+    monkeypatch.delenv("LOCATIONIQ_API_KEY", raising=False)
 
     def reject_network(*args, **kwargs):
         raise AssertionError("location search called a provider")
@@ -587,3 +589,21 @@ def test_location_search_without_a_provider_url_stays_usable(app, client, monkey
     finally:
         for key in ("geocoder", "venue_source", "time_zone_resolver"):
             app.extensions.pop(key, None)
+
+
+def test_locationiq_results_show_the_attribution_link(client, discovery):
+    geocoder, venues, zones = discovery
+    geocoder.attribution_label = "Search by LocationIQ.com"
+    geocoder.attribution_url = "https://locationiq.com"
+    geocoder.results = {"Berlin": [BERLIN]}
+    venues.venues = {
+        (BERLIN.latitude, BERLIN.longitude): [venue_element(42, "Café Einstein")],
+    }
+    zones.zones = {(BERLIN.latitude, BERLIN.longitude): "Europe/Berlin"}
+    page = client.get("/?location=Berlin")
+    assert page.status_code == 200
+    body = page.get_data(as_text=True)
+    assert 'href="https://locationiq.com"' in body
+    assert "Search by LocationIQ.com" in body
+    assert "© OpenStreetMap contributors, ODbL" in body
+    assert "test-locationiq-key" not in body
