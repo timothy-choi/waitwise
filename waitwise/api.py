@@ -3,6 +3,7 @@
 from datetime import datetime
 
 from flask import Blueprint, jsonify, request
+from sqlalchemy import select
 from werkzeug.exceptions import BadRequest
 
 from waitwise.forecast import forecast_view
@@ -106,8 +107,17 @@ def read_json_object():
     return payload, None
 
 
+def place_by_slug(slug: str) -> Place | None:
+    """Exact slug match. The deploy smoke check uses harbor-and-rye."""
+    return db.session.scalar(select(Place).where(Place.slug == slug))
+
+
 @api.get("/places")
 def list_places():
+    slug = request.args.get("slug", "").strip()
+    if slug:
+        place = place_by_slug(slug)
+        return jsonify([place_summary(place)] if place is not None else [])
     term = request.args.get("q", "").strip()
     return jsonify([place_summary(place) for place in places_matching(term)])
 

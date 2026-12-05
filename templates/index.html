@@ -1,37 +1,74 @@
 {% extends "base.html" %}
-{% block title %}Places · WaitWise{% endblock %}
+{% block title %}Find a place · WaitWise{% endblock %}
 {% block content %}
 <section class="panel">
   <form class="search" method="get" action="{{ url_for('web.index') }}" role="search">
-    <label for="q">Search by place name</label>
+    <label for="location">City, neighborhood, or postal code</label>
     <div class="search-row">
-      <input id="q" name="q" type="search" value="{{ q }}" placeholder="Try harbor, clinic, or coffee">
-      <button type="submit">Search</button>
+      <input id="location" name="location" type="text" value="{{ result.location }}" maxlength="120" autocomplete="off" placeholder="Berlin, Kyoto, or 75001">
+      <button type="submit">Search this area</button>
     </div>
   </form>
+  <p class="help">Search runs when you submit. Coverage follows the map data, for any country the providers know.</p>
+  <p class="nav-link"><a href="{{ url_for('web.demo') }}">Try the demo</a> to browse fictional seed places.</p>
 
-  {% if q %}
-    <h1>Results for “{{ q }}”</h1>
-    <p class="nav-link"><a href="{{ url_for('web.index') }}">Show all places</a></p>
-  {% else %}
-    <h1>Places</h1>
-  {% endif %}
-
-  {% if places %}
-    <p class="result-count">{{ places|length }} place{{ '' if places|length == 1 else 's' }}</p>
-    <ul class="place-list">
-      {% for place in places %}
+  {% if result.status == 'unconfigured' %}
+    <h1>Location search is not configured</h1>
+    <p class="empty" role="status">Location search is off until a provider is selected. Set GEOCODER_PROVIDER to locationiq and set LOCATIONIQ_API_KEY, or set NOMINATIM_URL to a Nominatim-compatible search URL. Saved places and the demo directory remain available.</p>
+  {% elif result.status == 'unknown' %}
+    <h1>Unknown location</h1>
+    <p class="empty" role="status">No location matched “{{ result.location }}”. Try a city, neighborhood, or postal code, and include the region or country when the name is used in more than one place.</p>
+  {% elif result.status == 'choices' %}
+    <h1>Choose a location</h1>
+    <p>More than one location matches “{{ result.location }}”. Choose the area to search.</p>
+    <ul class="choice-list">
+      {% for hit in result.choices %}
         <li>
-          <a href="{{ url_for('web.place_detail', place_id=place.id) }}">{{ place.name }}</a>
-          <span class="category">{{ place.category }}</span>
-          {% if place.is_demo %}<span class="badge">Fictional demo</span>{% endif %}
+          <a href="{{ url_for('web.index', location=result.location, choice=hit.place_id) }}">{{ hit.label }}</a>
+          {% if hit.region %}<span class="choice-meta">Region: {{ hit.region }}</span>{% endif %}
+          {% if hit.country %}<span class="choice-meta">Country: {{ hit.country }}</span>{% endif %}
         </li>
       {% endfor %}
     </ul>
-  {% elif q %}
-    <p class="empty" role="status">No places match “{{ q }}”. Try a shorter name, or show all places.</p>
+  {% elif result.status == 'unavailable' %}
+    <h1>Search temporarily unavailable</h1>
+    <p class="empty" role="status">The location search is temporarily unavailable{% if result.area_label %} for {{ result.area_label }}{% endif %}. Saved places can still be opened, and wait reports can still be submitted.</p>
+  {% elif result.status == 'empty' %}
+    <h1>Venues near {{ result.area_label }}</h1>
+    <p class="empty" role="status">No matching venues near {{ result.area_label }}.</p>
+  {% elif result.status == 'filtered' %}
+    <h1>Venues near {{ result.area_label }}</h1>
+    <p class="empty" role="status">No venues near {{ result.area_label }} match “{{ result.name_query }}”.</p>
+  {% elif result.status == 'results' %}
+    <h1>Venues near {{ result.area_label }}</h1>
+    <p class="result-count">{{ result.places|length }} venue{{ '' if result.places|length == 1 else 's' }}</p>
+    <ul class="place-list">
+      {% for place in result.places %}
+        <li>
+          <a href="{{ url_for('web.place_detail', place_id=place.id) }}">{{ place.name }}</a>
+          <span class="category">{{ place.category }}</span>
+        </li>
+      {% endfor %}
+    </ul>
   {% else %}
-    <p class="empty" role="status">No places are in the directory yet. Run <code>flask --app waitwise seed</code> to load fictional demo places.</p>
+    <h1>Find a place</h1>
+    <p>Enter a city, neighborhood, or postal code to see nearby venues.</p>
+  {% endif %}
+
+  {% if result.attribution_url and result.attribution_label %}
+    <p class="attribution"><a href="{{ result.attribution_url }}">{{ result.attribution_label }}</a></p>
+  {% endif %}
+
+  {% if result.area_label and result.status in ['empty', 'filtered', 'results'] %}
+    <form class="search" method="get" action="{{ url_for('web.index') }}" role="search">
+      <label for="q">Filter these venues by name</label>
+      <input type="hidden" name="location" value="{{ result.location }}">
+      <input type="hidden" name="choice" value="{{ result.choice_id }}">
+      <div class="search-row">
+        <input id="q" name="q" type="search" value="{{ result.name_query }}" maxlength="120" placeholder="Cafe, clinic, or a venue name">
+        <button type="submit">Filter</button>
+      </div>
+    </form>
   {% endif %}
 </section>
 {% endblock %}
