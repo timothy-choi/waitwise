@@ -254,9 +254,76 @@ RABBITMQ_URL=amqp://waitwise:waitwise@127.0.0.1:5672/%2F \
   python -m pytest tests/integration -q
 ```
 
-The unit step does not set `TEST_DATABASE_URL` or `RABBITMQ_URL`. The integration step uses the same database URL the local suite accepts, and the local broker URL above. The existing fixture checks that database target before it connects and then applies the Alembic migrations. A failing test fails the job. The workflow has read-only `contents` permission. It does not receive production credentials and does not call Overpass or Open-Meteo.
+The unit step does not set `TEST_DATABASE_URL` or `RABBITMQ_URL`. The integration step uses the same database URL the local suite accepts, and the local broker URL above. The existing fixture checks that database target before it connects and then applies the Alembic migrations. A failing test fails the job. The workflow has read-only `contents` permission. The Tests job does not receive production credentials and does not call Overpass or Open-Meteo.
+
+The Deploy production job runs only after Tests succeeds for a push whose ref is `refs/heads/main`. A pull request and a feature-branch push still run Tests. Deploy production is skipped for those events. The job setup, the serialization rule, and the failure checks are in Continuous delivery.
 
 On GitHub, open the Actions tab, select the Pipeline workflow, and open the run for the commit or pull request. The Tests job lists the Unit tests and Integration tests steps, and each step log contains that suite's pytest result.
+
+## Continuous delivery
+
+Pushes to `main` deploy the commit that passed Tests to the existing Heroku app. The workflow file is `.github/workflows/pipeline.yml`. The deploy procedure is `.github/scripts/deploy_production.sh`. The script reads `HEROKU_API_KEY` from the environment, masks it, and does not print it. Only the Deploy the tested commit step passes that secret in. The Tests job and the checkout step do not reference it.
+
+The production app, Postgres database, RabbitMQ worker, scheduler jobs, and monitoring stay in place. The deploy job publishes the tested commit. Add-ons, config vars, and dyno formation stay as they are. Migrations run only through the existing Procfile command `release: alembic upgrade head`. The script does not run a second migration. It waits until the release Heroku created for that build reports status `succeeded`.
+
+### Repository Actions settings
+
+This repository is private on GitHub Free. The deploy job does not use a GitHub Environment. Create the secret and variables on the repository before the first merge to `main`. The names are exact.
+
+1. Open the repository on GitHub, then Settings, then Secrets and variables, then Actions.
+2. On the Secrets tab, choose New repository secret. Name it `HEROKU_API_KEY`.
+3. Create the token on your machine. The command prints the authorization, including the token. Paste the token into that repository secret. Revoke the authorization if the token appears in a shell transcript or a log.
+
+```bash
+heroku authorizations:create --description "waitwise GitHub Actions"
+```
+
+4. On the Variables tab, choose New repository variable. Name it `HEROKU_APP_NAME` and set the value to `waitwise`.
+5. Add another repository variable named `WAITWISE_WEB_URL`. Set it to the Web URL from `heroku apps:info -a waitwise`, with no trailing slash. Copy that URL from the command. The workflow does not hardcode it.
+
+| Name | Kind | Where | Value |
+| --- | --- | --- | --- |
+| `HEROKU_API_KEY` | Repository secret | Settings, Secrets and variables, Actions, Secrets | Heroku authorization token from the command above |
+| `HEROKU_APP_NAME` | Repository variable | Settings, Secrets and variables, Actions, Variables | `waitwise` |
+| `WAITWISE_WEB_URL` | Repository variable | Settings, Secrets and variables, Actions, Variables | Web URL from `heroku apps:info -a waitwise`, no trailing slash |
+
+`HEROKU_API_KEY` is listed only on the Deploy the tested commit step. Feature-branch pushes and pull requests still run Tests, and the `refs/heads/main` gate skips Deploy production, so those runs do not execute the step that reads the secret.
+
+The deploy step is the only step that reads these three names. It checks out the tested commit with full history and archives that commit. It requests signed upload URLs with `POST /apps/<app-name>/sources`, uploads the archive to the returned URL, and creates a Heroku build whose `source_blob.version` is `GITHUB_SHA`. The job accepts the release when that build succeeded, the build version is the tested SHA, and the release status is `succeeded`. When the slug records a commit, that commit must be the same SHA. The Procfile release process runs during that release. A failed release stays off the current slot.
+
+Smoke checks run only after that successful release, or when Heroku's current release is already the tested commit. Each check is a GET, with a 20-second limit, and retries up to six times, ten seconds apart, while the web dyno boots.
+
+- `GET /healthz` must return HTTP 200 and `{"status":"ok"}`.
+- `GET /api/v1/places/1` must return HTTP 200 with `id` 1, `name` `Harbor & Rye`, `slug` `harbor-and-rye`, an `estimate` object, and a `forecast` object. The forecast object includes `available`, `generated_at`, `recommended_start`, `recommended_end`, `minutes`, `sample_count`, `bucket`, `uses_demo_data`, `reason`, and `slots`.
+
+The place check expects the seeded first place. A database without that seed fails the place check after the release has already succeeded. The job summary records the tested commit SHA, the Heroku release version, the release status, the serialization decision, and both smoke-check results.
+
+### One deploy at a time
+
+Two rules keep an older queued commit from replacing a newer release.
+
+1. The Deploy production job uses the concurrency group `waitwise-production` with `cancel-in-progress: false`. GitHub runs one production deploy at a time. A deploy that has started runs through its release migration. Later `main` pushes wait in the queue.
+2. When a waiting job starts, it fetches `origin/main` and waits until Heroku has no pending build or release, for up to ten minutes. It then reads the current release. The commit on that release is the slug commit when Heroku recorded one. Otherwise it is the build `source_blob.version` for that slug. Otherwise it is a release description of the form `Deploy <sha>`. The same commit is not built again, and the smoke checks still run. A tested commit that is an ancestor of the current release is not uploaded. The job writes that decision to the summary and exits successfully. A tested commit that is a descendant is uploaded. If the two commits are not in the same history, or the current release has a slug and no resolvable commit, the job fails and does not upload.
+
+The build poll is bounded at 15 minutes and the release poll at 10 minutes. The job itself stops after 45 minutes. A later job waits for a build that is still pending before it chooses, so a build left running by a cancelled runner is not overtaken by a second upload.
+
+### What to check when a production run fails
+
+Deployment fails before a release is accepted: the summary names the tested commit and says the release was not accepted. `heroku releases -a waitwise` still shows the previous release as current. The Actions log names the Heroku build ID and points to that build on Heroku. It does not download the build output or print an output-stream URL, a signed upload URL, a token, or a connection string. Fix the build in a new commit and push it to `main`. The manual commands in Production release on Heroku remain the recovery path.
+
+The release migration fails: the build can succeed while the release status is `failed`. Heroku runs `alembic upgrade head` from the Procfile and leaves the previous release current. The Actions log names the release version and points to that release on Heroku. Run `heroku releases -a waitwise` for the release list. Fix the migration in a new commit. The next release runs `alembic upgrade head` from the Procfile again.
+
+API error text and `git fetch` errors are still filtered before they are printed. The filter covers `postgres://`, `amqp://`, and `amqps://`.
+
+Smoke checks fail: Heroku already reported the release `succeeded` for the tested commit, and the job still fails. The summary shows which GET failed. Confirm `WAITWISE_WEB_URL` matches the Web URL from `heroku apps:info -a waitwise`. Confirm `/healthz` returns `{"status":"ok"}` and place 1 is still Harbor & Rye. The checks stop after six attempts.
+
+### How to verify the three runs
+
+Feature branch: push this branch. Open Actions, then Pipeline, then the run for that push. Tests runs Unit tests and Integration tests. Deploy production is skipped because the ref is not `refs/heads/main`. Save the run link and both pytest summaries.
+
+Pull request: open a pull request from the branch. The `pull_request` run shows the same split. Tests runs, and Deploy production is skipped. Save that run link.
+
+First automatic deploy: merge the pull request into `main`. The push to `refs/heads/main` runs Tests, then Deploy production. Save the job summary with the tested commit SHA, the Heroku release version, and the two smoke-check results. `heroku releases -a waitwise` should list that version as current. This production observation is pending until that merge.
 
 ## Production release on Heroku
 
@@ -268,9 +335,7 @@ worker: python -m waitwise.analyzer_consumer
 release: alembic upgrade head
 ```
 
-The release process applies Alembic migrations before the new web process starts. The `worker` process is the analyzer consumer. It does not change the web process, which still starts one Gunicorn worker. Do not create the Heroku app, the database, or a RabbitMQ broker until the reviewed commit is ready. The Essential-0 Postgres plan is a paid add-on. This repository does not contain a production `DATABASE_URL` or `RABBITMQ_URL`.
-
-Use your own app name in place of `YOUR-APP-NAME`. The Heroku CLI must already be logged in.
+The release process applies Alembic migrations before the new web and worker processes start. The `worker` process is the analyzer consumer. The web process still starts one Gunicorn worker. These commands are the manual recovery path when the deploy job cannot publish a release, and they are how the app was first created. Use your own app name in place of `YOUR-APP-NAME`. The current app name is `waitwise`. The Heroku CLI must already be logged in. The Essential-0 Postgres plan is a paid add-on. This repository does not contain a production `DATABASE_URL` or `RABBITMQ_URL`.
 
 ```bash
 heroku create YOUR-APP-NAME
@@ -457,7 +522,7 @@ heroku logs -n 1500 -a YOUR-APP-NAME | grep '"worker":"analyzer"'
 
 These steps need the Heroku app, the scrape token, and Grafana Cloud. They are not part of the local test run.
 
-1. Deploy the reviewed commit by hand: `git push heroku <reviewed-commit>:main`.
+1. A push to `main` deploys the tested commit after Tests succeeds. To publish a reviewed commit by hand, use `git push heroku <reviewed-commit>:main`.
 2. Set `WAITWISE_METRICS_TOKEN` with the `heroku config:set` command above.
 3. Start Alloy locally with the five environment variables.
 4. Generate normal traffic: `curl -fsS "$BASE_URL/"` and `curl -fsS "$BASE_URL/places/1"`.
@@ -471,6 +536,26 @@ Places store an IANA time zone, optional opening hours, optional provider metada
 
 ## Design notes
 
-PostgreSQL is the shared store for the web process, the collector, and the analyzer, which run as separate processes. Reports have to outlive a Flask restart, and the same rows need timezone-aware timestamps and a real constraint on wait minutes. Alembic applies that schema to an empty database, and later revisions upgrade a database that already has reports, so local Docker and a later production database follow the same migrations instead of a one-off `create_all`. The analyzer writes the forecast before a request arrives, so the place page and the API read one saved recommendation instead of recalculating it. The unit tests exercise those rules without a database. On Heroku, the release command applies the same Alembic chain before the Gunicorn web process starts, and the collector and analyzer remain separate one-off commands.
+PostgreSQL is the shared store for the web process, the collector, and the analyzer, which run as separate processes. Reports have to outlive a Flask restart, and the same rows need timezone-aware timestamps and a real constraint on wait minutes. Alembic applies that schema to an empty database, and later revisions upgrade a database that already has reports, so local Docker and a later production database follow the same migrations instead of a one-off `create_all`. The analyzer writes the forecast before a request arrives, so the place page and the API read one saved recommendation instead of recalculating it. The unit tests exercise those rules without a database. On Heroku, the release command applies the same Alembic chain before the Gunicorn web process starts, and the collector and analyzer remain separate one-off commands. The production deploy job publishes the tested commit and waits for that release to succeed. Migrations stay on the Procfile release command.
 
 The API reuses the HTML search and the one-hour median. JSON reports require an actual integer, while the HTML form still accepts the same digits typed into a text field. The collector keeps fictional seed rows separate by writing only places with an OpenStreetMap provider id, and it refuses to replace a parsed opening-hours week with an unknown or unsupported value. When `RABBITMQ_URL` is set, a committed place refresh publishes `place_inputs_refreshed`. The analyzer consumer writes that place's forecast. The hourly analyzer remains the refresh for crowd reports and expired windows.
+
+## Rubric evidence
+
+Save the command output, the Actions run link, or the Heroku release line named in each row. Production checks stay pending until they are observed on the live app or on a `main` deploy. Local commands below are safe to re-run. They do not deploy or change Heroku.
+
+| # | Item | Where to look | Command or check | Evidence to save | Status |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Web application and crowd reports | `waitwise/web.py`, `templates/`, `migrations/` | README set up, then directory, search, place page, a valid report, and an invalid report | Page responses and the saved report row | Production pages pending |
+| 2 | Data collection | `waitwise/collector.py`, `tests/unit/test_providers.py` | `python -m waitwise.collector` against the documented local database | Collector status line and the stored hours | Production collector log pending |
+| 3 | Forecast | `waitwise/forecast.py`, `waitwise/analyzer.py`, `tests/unit/test_forecast.py` | README forecast demo: analyzer output, forecast row, and place JSON for the same place id, `generated_at`, window, and minutes | Those three records side by side | Production forecast pending |
+| 4 | Unit tests | `tests/unit/` | `env -u TEST_DATABASE_URL env -u RABBITMQ_URL python -m pytest tests/unit -q` | Pytest summary | Save the local output |
+| 5 | PostgreSQL persistence | `compose.yaml`, `waitwise/models.py`, `migrations/`, `tests/integration/database.py` | `alembic upgrade head`, seed twice, stop Flask, start Flask, and confirm the report is still there | Migration revision, second seed, and the report after restart | Production database pending |
+| 6 | REST collaboration | `waitwise/api.py`, `tests/integration/test_api_reports.py` | `GET /api/v1/places/1` and `POST /api/v1/places/1/reports` with an integer wait | Response status, place id, and report id | Production API pending |
+| 7 | Public production environment | `Procfile`, `.python-version`, `requirements.txt`, Production release on Heroku | `heroku apps:info -a waitwise` and the manual recovery commands | App name, Web URL, and the current release | Production observation pending |
+| 8 | Integration tests | `tests/integration/`, `tests/integration/database.py` | `TEST_DATABASE_URL=postgresql+psycopg://waitwise:waitwise@127.0.0.1:55433/waitwise_test RABBITMQ_URL=amqp://waitwise:waitwise@127.0.0.1:5672/%2F python -m pytest tests/integration -q` | Pytest summary, including a second run | Save the local output |
+| 9 | Mocks, fakes, or spies | `tests/doubles.py`, `tests/unit/test_broker_fake.py`, `tests/integration/test_provider_doubles.py` | The unit command above and the integration command above | `InMemoryBrokerFake` from the unit suite, and `PlacesClientMock` and `WeatherClientMock` from the integration suite | Save both pytest summaries |
+| 10 | Continuous integration | `.github/workflows/pipeline.yml` Tests job | Push a feature branch and open a pull request | Actions run links and both pytest steps | GitHub Actions observation pending |
+| 11 | Production monitoring and instrumentation | `waitwise/health.py`, `waitwise/metrics.py`, `monitoring/` | README monitoring checks for `/healthz`, metrics auth, and worker JSON logs | Local health, metrics, and worker log lines | Production Grafana and uptime pending |
+| 12 | Event collaboration through messaging | `waitwise/publishing.py`, `waitwise/analyzer_consumer.py`, `tests/integration/test_messaging.py`, `Procfile` | The integration command above, plus the local consumer in Place refresh events | Publisher confirm, ack after commit, and `outcome=retry_exhausted` lines | Production worker log pending |
+| 13 | Continuous delivery | `.github/workflows/pipeline.yml` Deploy production job, `.github/scripts/deploy_production.sh` | Merge to `main` after the repository secret and variables in Continuous delivery are set | Job summary with the tested SHA, Heroku release version, and both smoke checks | Production observation pending |
