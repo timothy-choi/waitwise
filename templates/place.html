@@ -2,11 +2,16 @@
 {% block title %}{{ place.name }} · WaitWise{% endblock %}
 {% block content %}
 <article class="panel">
-  <p class="nav-link"><a href="{{ url_for('web.index') }}">All places</a></p>
+  <p class="nav-link">
+    <a href="{{ url_for('web.index') }}">Find a place</a>
+    {% if place.is_demo %} · <a href="{{ url_for('web.demo') }}">Demo directory</a>{% endif %}
+  </p>
   <p class="eyebrow">{{ place.category }}</p>
   <h1>{{ place.name }}</h1>
   {% if place.is_demo %}
     <p class="banner">Fictional demo place. Reports marked “Seed data” were generated for this demo, not collected from a real crowd.</p>
+  {% else %}
+    <p class="meta">Saved venue. The current estimate stays unavailable until a wait report arrives in the last hour. The recommendation stays unavailable until opening hours are known and enough reports support it.</p>
   {% endif %}
   <p class="meta">Time zone: {{ place.time_zone }}</p>
 

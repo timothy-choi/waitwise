@@ -168,3 +168,19 @@ def test_unknown_place_returns_json_404_without_saving(client, monkeypatch):
     assert posted.status_code == 404
     assert posted.json == {"error": "Place not found."}
     assert saved == []
+
+
+def test_slug_lookup_returns_the_labeled_demo_place(client, monkeypatch):
+    monkeypatch.setattr(
+        "waitwise.api.place_by_slug",
+        lambda slug: place() if slug == "harbor-and-rye" else None,
+    )
+    found = client.get("/api/v1/places?slug=harbor-and-rye")
+    assert found.status_code == 200
+    assert found.json[0]["slug"] == "harbor-and-rye"
+    assert found.json[0]["name"] == "Harbor & Rye"
+    assert found.json[0]["is_demo"] is True
+
+    missing = client.get("/api/v1/places?slug=missing-place")
+    assert missing.status_code == 200
+    assert missing.json == []

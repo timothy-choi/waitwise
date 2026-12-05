@@ -4,7 +4,7 @@ import json
 
 import requests
 
-USER_AGENT = "WaitWise/0.2 (course project data collector)"
+USER_AGENT = "WaitWise/1.0 (course project; https://github.com/timothy-choi/waitwise)"
 TIMEOUT_SECONDS = (5, 25)
 MAX_RESPONSE_BYTES = 1_000_000
 _READ_CHUNK_BYTES = 64 * 1024
@@ -19,12 +19,21 @@ class ProviderError(Exception):
         super().__init__(f"{provider}: {message}")
 
 
-def request_json(method: str, url: str, *, provider: str, params=None, data=None) -> dict:
-    """Send one request and return a JSON object.
+def request_json(
+    method: str,
+    url: str,
+    *,
+    provider: str,
+    params=None,
+    data=None,
+    allow_list: bool = False,
+):
+    """Send one request and return a JSON object, or a JSON array when allowed.
 
     Timeouts, rate limits, network errors, and invalid bodies become ProviderError.
     The body is counted as it arrives and rejected before JSON parsing once it
-    passes MAX_RESPONSE_BYTES.
+    passes MAX_RESPONSE_BYTES. Nominatim search returns an array, so that caller
+    sets allow_list. Overpass and Open-Meteo stay on the object-only default.
     """
     response = None
     try:
@@ -52,9 +61,11 @@ def request_json(method: str, url: str, *, provider: str, params=None, data=None
             payload = json.loads(body)
         except ValueError as exc:
             raise ProviderError(provider, "response was not valid JSON") from exc
-        if not isinstance(payload, dict):
-            raise ProviderError(provider, "response was not a JSON object")
-        return payload
+        if isinstance(payload, dict):
+            return payload
+        if allow_list and isinstance(payload, list):
+            return payload
+        raise ProviderError(provider, "response was not a JSON object")
     except requests.Timeout as exc:
         raise ProviderError(provider, "request timed out") from exc
     except requests.ConnectionError as exc:

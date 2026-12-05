@@ -69,7 +69,7 @@ write_summary() {
     printf -- '- Decision: %s\n' "$decision"
     printf -- '- Outcome: %s\n' "$summary_status"
     printf -- '- `GET /healthz`: %s\n' "$health_result"
-    printf -- '- `GET /api/v1/places/1`: %s\n' "$place_result"
+    printf -- '- `GET /api/v1/places?slug=harbor-and-rye` and `GET /api/v1/places/<id>`: %s\n' "$place_result"
   } >>"$dest"
 }
 
@@ -366,14 +366,36 @@ run_smoke_checks() {
     die "GET /healthz did not return HTTP 200."
   fi
 
-  if ! smoke_get "/api/v1/places/1" "$workdir/place.json"; then
-    place_result="HTTP ${HTTP_CODE}"
-    die "GET /api/v1/places/1 did not return HTTP 200."
+  if ! smoke_get "/api/v1/places?slug=harbor-and-rye" "$workdir/place-list.json"; then
+    place_result="HTTP ${HTTP_CODE} slug lookup"
+    die "GET /api/v1/places?slug=harbor-and-rye did not return HTTP 200."
   fi
-  if ! jq -e '
-    .id == 1
+  if ! place_id="$(jq -er '
+    if type == "array" and length == 1
+      and .[0].slug == "harbor-and-rye"
+      and .[0].name == "Harbor & Rye"
+      and .[0].is_demo == true
+      and (.[0].id | type) == "number"
+    then .[0].id
+    else empty
+    end
+  ' "$workdir/place-list.json")"; then
+    place_result="HTTP 200 slug lookup did not match Harbor & Rye"
+    die "GET /api/v1/places?slug=harbor-and-rye did not match the seeded demo place."
+  fi
+  if ! [[ "$place_id" =~ ^[0-9]+$ ]]; then
+    place_result="HTTP 200 slug lookup returned an unexpected id"
+    die "The demo place id was not a number."
+  fi
+  if ! smoke_get "/api/v1/places/${place_id}" "$workdir/place.json"; then
+    place_result="HTTP ${HTTP_CODE} id=${place_id}"
+    die "GET /api/v1/places/${place_id} did not return HTTP 200."
+  fi
+  if ! jq -e --argjson id "$place_id" '
+    .id == $id
     and .name == "Harbor & Rye"
     and .slug == "harbor-and-rye"
+    and .is_demo == true
     and (.estimate | type == "object")
     and (.forecast | type == "object")
     and (.forecast | has("available") and has("generated_at") and has("recommended_start")
@@ -381,10 +403,10 @@ run_smoke_checks() {
       and has("bucket") and has("uses_demo_data") and has("reason") and has("slots"))
   ' "$workdir/place.json" >/dev/null; then
     place_result="HTTP 200 body did not match Harbor & Rye"
-    die "GET /api/v1/places/1 did not match the seeded place."
+    die "GET /api/v1/places/${place_id} did not match the seeded demo place."
   fi
   place_name="$(jq -r '.name' "$workdir/place.json")"
-  place_result="HTTP 200 id=1 slug=harbor-and-rye name=${place_name}"
+  place_result="HTTP 200 slug=harbor-and-rye id=${place_id} name=${place_name}"
 }
 
 wait_until_idle

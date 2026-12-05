@@ -22,6 +22,7 @@ The collector keeps the last parsed week when a refresh is unsupported.
 """
 
 from dataclasses import dataclass
+import os
 import re
 from collections.abc import Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -34,6 +35,17 @@ OVERPASS_URLS = (
     "https://overpass-api.de/api/interpreter",
     "https://overpass.openstreetmap.fr/api/interpreter",
 )
+
+
+def overpass_urls() -> tuple[str, ...]:
+    """Interpreters for this process. WAITWISE_OVERPASS_URLS overrides the default.
+
+    A comma-separated list switches the provider without a code change. Blank
+    entries are ignored. An empty override keeps the two public interpreters.
+    """
+    raw = os.environ.get("WAITWISE_OVERPASS_URLS", "")
+    urls = tuple(part.strip() for part in raw.split(",") if part.strip())
+    return urls or OVERPASS_URLS
 PROVIDER = "openstreetmap"
 ATTRIBUTION = "© OpenStreetMap contributors, ODbL"
 OSM_TYPES = ("node", "way", "relation")
@@ -54,6 +66,9 @@ AMENITY_CATEGORIES = {
     "fast_food": "Restaurant",
     "clinic": "Clinic",
     "doctors": "Clinic",
+    "pharmacy": "Pharmacy",
+    "bank": "Bank",
+    "library": "Library",
     "townhall": "Government office",
     "courthouse": "Government office",
     "post_office": "Government office",
@@ -175,7 +190,7 @@ def fetch_elements(places: Sequence[CuratedPlace] | None = None) -> tuple[dict[s
     curated = CURATED_PLACES if places is None else places
     query = build_overpass_query(curated)
     failures = []
-    for url in OVERPASS_URLS:
+    for url in overpass_urls():
         try:
             payload = request_json("POST", url, provider="Overpass", data={"data": query})
             found = _index_elements(payload, curated)

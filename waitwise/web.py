@@ -3,7 +3,7 @@
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from flask import Blueprint, abort, redirect, render_template, request, url_for
+from flask import Blueprint, abort, current_app, redirect, render_template, request, url_for
 from sqlalchemy import select
 
 from waitwise.models import Place, WaitReport, db
@@ -178,9 +178,29 @@ def save_crowd_report(place: Place, minutes: int, now: datetime) -> WaitReport:
 
 @bp.get("/")
 def index():
+    from waitwise.discovery import search_area, services_for
+
+    geocoder, venues, zones = services_for(current_app)
+    result = search_area(
+        db.session,
+        location=request.args.get("location", ""),
+        choice_id=request.args.get("choice", ""),
+        name_query=request.args.get("q", ""),
+        geocoder=geocoder,
+        venues=venues,
+        time_zones=zones,
+    )
+    return render_template("index.html", result=result)
+
+
+@bp.get("/demo")
+def demo():
     term = request.args.get("q", "").strip()
-    places = places_matching(term)
-    return render_template("index.html", places=places, q=term)
+    statement = select(Place).where(Place.is_demo.is_(True)).order_by(Place.name.asc(), Place.id.asc())
+    if term:
+        statement = statement.where(Place.name.ilike(contains_pattern(term), escape="\\"))
+    places = db.session.scalars(statement).all()
+    return render_template("demo.html", places=places, q=term)
 
 
 @bp.get("/places/<int:place_id>")

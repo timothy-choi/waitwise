@@ -6,7 +6,9 @@ Run it as its own process, with Flask stopped:
 
 It reads DATABASE_URL, refreshes a curated set of OpenStreetMap places, and
 stores one current Open-Meteo observation per place. Fictional seed places
-are not updated.
+are not updated. After the curated places, it refreshes a bounded batch of
+venues saved by location search. Each of those publishes only after its
+refresh commits. A failure of that batch leaves the saved rows in place.
 
 A place refresh is committed when that place row, including its opening hours,
 is saved. Weather is stored afterward and is not a forecast input. When
@@ -31,8 +33,11 @@ from waitwise.providers.http import ProviderError
 from waitwise.providers.places import (
     ATTRIBUTION as PLACE_ATTRIBUTION,
     CURATED_PLACES,
+    OSM_TYPES,
     PROVIDER as PLACE_PROVIDER,
+    CuratedPlace,
     normalize_element,
+    valid_time_zone,
 )
 from waitwise.providers.places import NormalizedPlace
 from waitwise.providers.clients import PlacesClient, WeatherClient
@@ -130,8 +135,51 @@ def upsert_weather_observation(session, place_id: int, reading: NormalizedWeathe
     return "existing"
 
 
+DISCOVERY_REFRESH_BATCH = 10
+
+
+def discovery_refresh_targets(session) -> list[CuratedPlace]:
+    """The oldest discovered venues, capped at one collector batch.
+
+    Curated places and fictional demo rows are left to their own paths.
+    A missing refreshed_at sorts first, then the oldest stamp, then the place id.
+    """
+    curated_ids = [place.provider_id for place in CURATED_PLACES]
+    refreshed = Place.provider_metadata["refreshed_at"].astext
+    rows = session.scalars(
+        select(Place)
+        .where(
+            Place.provider == PLACE_PROVIDER,
+            Place.is_demo.is_(False),
+            Place.provider_id.is_not(None),
+            Place.provider_id.not_in(curated_ids),
+        )
+        .order_by(refreshed.asc().nulls_first(), Place.id.asc())
+        .limit(DISCOVERY_REFRESH_BATCH)
+    ).all()
+    targets = []
+    for row in rows:
+        curated = curated_from_saved_place(row)
+        if curated is not None:
+            targets.append(curated)
+    return targets
+
+
+def curated_from_saved_place(place: Place) -> CuratedPlace | None:
+    """Rebuild a collector target from a venue saved by location search."""
+    provider_id = place.provider_id or ""
+    if "/" not in provider_id:
+        return None
+    kind, raw_id = provider_id.split("/", 1)
+    if kind not in OSM_TYPES or not raw_id.isdigit():
+        return None
+    if not valid_time_zone(place.time_zone):
+        return None
+    return CuratedPlace(kind, int(raw_id), place.time_zone, place.name, place.category)
+
+
 def run_collection(places_client=None, weather_client=None, publisher=None) -> int:
-    """Refresh curated places and weather. Returns 0 only when every step works.
+    """Refresh curated places, a batch of discovered venues, and weather.
 
     The clients default to the live Overpass and Open-Meteo clients. Tests pass
     substitutes here; the command-line entry point does not. publisher is used
@@ -230,6 +278,8 @@ def _collect(places_client, weather_client, started: float, publisher=None) -> i
         print(f"OK place {record.provider_id} {record.name} ({note})")
         _publish_refresh(publisher, place_id, record.provider_id, failures)
 
+    _refresh_discovered_places(places_client, publisher, saved, failures)
+
     weather_inserted = 0
     weather_existing = 0
     for place_id, record in saved:
@@ -291,6 +341,65 @@ def _collect(places_client, weather_client, started: float, publisher=None) -> i
     print("status: ok")
     _log_collector(started, "ok", counts)
     return 0
+
+
+def _refresh_discovered_places(places_client, publisher, saved: list, failures: list[str]) -> None:
+    """Refresh one bounded batch. An empty batch does not call the provider."""
+    targets = discovery_refresh_targets(db.session)
+    if not targets:
+        return
+    print(f"Refreshing {len(targets)} discovered place(s).")
+    try:
+        elements, endpoint, endpoint_failures = places_client.fetch_elements(targets)
+    except ProviderError as exc:
+        message = f"FAIL discovered places: {exc}"
+        failures.append(message)
+        print(message)
+        print("Previously saved places were left unchanged.")
+        return
+    except ValueError as exc:
+        message = f"FAIL discovered places: {exc}"
+        failures.append(message)
+        print(message)
+        return
+
+    for failure in endpoint_failures:
+        print(f"WARN Overpass endpoint failed: {failure}")
+    print(f"Overpass {endpoint} returned {len(elements)} discovered element(s).")
+    for curated in targets:
+        element = elements.get(curated.provider_id)
+        if element is None:
+            message = f"FAIL place {curated.provider_id}: not in the Overpass response"
+            failures.append(message)
+            print(message)
+            continue
+        try:
+            record = normalize_element(curated, element)
+            place_id, note = upsert_place(db.session, record)
+            _stamp_refresh(place_id)
+            db.session.commit()
+        except ValueError as exc:
+            db.session.rollback()
+            message = f"FAIL place {curated.provider_id}: {exc}"
+            failures.append(message)
+            print(message)
+            continue
+        except Exception as exc:
+            db.session.rollback()
+            message = f"FAIL place {curated.provider_id}: could not save ({_public_error(exc)})"
+            failures.append(message)
+            print(message)
+            continue
+        saved.append((place_id, record))
+        print(f"OK place {record.provider_id} {record.name} ({note})")
+        _publish_refresh(publisher, place_id, curated.provider_id, failures)
+
+
+def _stamp_refresh(place_id: int) -> None:
+    place = db.session.get(Place, place_id)
+    metadata = dict(place.provider_metadata or {})
+    metadata["refreshed_at"] = _utcnow().isoformat()
+    place.provider_metadata = metadata
 
 
 def _publish_refresh(publisher, place_id: int, provider_id: str, failures: list[str]) -> None:
