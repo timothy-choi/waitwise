@@ -262,32 +262,32 @@ On GitHub, open the Actions tab, select the Pipeline workflow, and open the run 
 
 ## Continuous delivery
 
-Pushes to `main` deploy the commit that passed Tests to the existing Heroku app. The workflow file is `.github/workflows/pipeline.yml`. The deploy procedure is `.github/scripts/deploy_production.sh`. The script reads `HEROKU_API_KEY` from the environment, masks it, and does not print it. The Tests job does not declare that secret.
+Pushes to `main` deploy the commit that passed Tests to the existing Heroku app. The workflow file is `.github/workflows/pipeline.yml`. The deploy procedure is `.github/scripts/deploy_production.sh`. The script reads `HEROKU_API_KEY` from the environment, masks it, and does not print it. Only the Deploy the tested commit step passes that secret in. The Tests job and the checkout step do not reference it.
 
 The production app, Postgres database, RabbitMQ worker, scheduler jobs, and monitoring stay in place. The deploy job publishes the tested commit. Add-ons, config vars, and dyno formation stay as they are. Migrations run only through the existing Procfile command `release: alembic upgrade head`. The script does not run a second migration. It waits until the release Heroku created for that build reports status `succeeded`.
 
-### GitHub environment
+### Repository Actions settings
 
-Create these on the repository before the first merge to `main`. The names are exact.
+This repository is private on GitHub Free. The deploy job does not use a GitHub Environment. Create the secret and variables on the repository before the first merge to `main`. The names are exact.
 
-1. Open the repository on GitHub, then Settings, then Environments, and create an environment named `production`.
-2. Leave required reviewers empty so a successful Tests job on `main` deploys immediately. A required reviewer holds the deploy job until a person approves it.
-3. In that environment, add the secret `HEROKU_API_KEY`.
-4. Create the token on your machine. The command prints the authorization, including the token. Copy the token into the environment secret only. Revoke the authorization if the token appears in a shell transcript or a log.
+1. Open the repository on GitHub, then Settings, then Secrets and variables, then Actions.
+2. On the Secrets tab, choose New repository secret. Name it `HEROKU_API_KEY`.
+3. Create the token on your machine. The command prints the authorization, including the token. Paste the token into that repository secret. Revoke the authorization if the token appears in a shell transcript or a log.
 
 ```bash
 heroku authorizations:create --description "waitwise GitHub Actions"
 ```
 
-5. In the same environment, add the variable `HEROKU_APP_NAME` with the value `waitwise`.
-6. Add the variable `WAITWISE_WEB_URL`. Set it to the Web URL from `heroku apps:info -a waitwise`, with no trailing slash. Copy that URL from the command. The workflow does not hardcode it.
-7. Repository secrets and repository variables are not used. The Tests job does not select the `production` environment, so it does not receive `HEROKU_API_KEY`, `HEROKU_APP_NAME`, or `WAITWISE_WEB_URL`.
+4. On the Variables tab, choose New repository variable. Name it `HEROKU_APP_NAME` and set the value to `waitwise`.
+5. Add another repository variable named `WAITWISE_WEB_URL`. Set it to the Web URL from `heroku apps:info -a waitwise`, with no trailing slash. Copy that URL from the command. The workflow does not hardcode it.
 
-| Name | Kind | Environment | Value |
+| Name | Kind | Where | Value |
 | --- | --- | --- | --- |
-| `HEROKU_API_KEY` | Secret | `production` | Heroku authorization token from the command above |
-| `HEROKU_APP_NAME` | Variable | `production` | `waitwise` |
-| `WAITWISE_WEB_URL` | Variable | `production` | Web URL from `heroku apps:info -a waitwise`, no trailing slash |
+| `HEROKU_API_KEY` | Repository secret | Settings, Secrets and variables, Actions, Secrets | Heroku authorization token from the command above |
+| `HEROKU_APP_NAME` | Repository variable | Settings, Secrets and variables, Actions, Variables | `waitwise` |
+| `WAITWISE_WEB_URL` | Repository variable | Settings, Secrets and variables, Actions, Variables | Web URL from `heroku apps:info -a waitwise`, no trailing slash |
+
+`HEROKU_API_KEY` is listed only on the Deploy the tested commit step. Feature-branch pushes and pull requests still run Tests, and the `refs/heads/main` gate skips Deploy production, so those runs do not execute the step that reads the secret.
 
 The deploy step is the only step that reads these three names. It checks out the tested commit with full history and archives that commit. It requests signed upload URLs with `POST /apps/<app-name>/sources`, uploads the archive to the returned URL, and creates a Heroku build whose `source_blob.version` is `GITHUB_SHA`. The job accepts the release when that build succeeded, the build version is the tested SHA, and the release status is `succeeded`. When the slug records a commit, that commit must be the same SHA. The Procfile release process runs during that release. A failed release stays off the current slot.
 
@@ -558,4 +558,4 @@ Save the command output, the Actions run link, or the Heroku release line named 
 | 10 | Continuous integration | `.github/workflows/pipeline.yml` Tests job | Push a feature branch and open a pull request | Actions run links and both pytest steps | GitHub Actions observation pending |
 | 11 | Production monitoring and instrumentation | `waitwise/health.py`, `waitwise/metrics.py`, `monitoring/` | README monitoring checks for `/healthz`, metrics auth, and worker JSON logs | Local health, metrics, and worker log lines | Production Grafana and uptime pending |
 | 12 | Event collaboration through messaging | `waitwise/publishing.py`, `waitwise/analyzer_consumer.py`, `tests/integration/test_messaging.py`, `Procfile` | The integration command above, plus the local consumer in Place refresh events | Publisher confirm, ack after commit, and `outcome=retry_exhausted` lines | Production worker log pending |
-| 13 | Continuous delivery | `.github/workflows/pipeline.yml` Deploy production job, `.github/scripts/deploy_production.sh` | Merge to `main` after the environment in Continuous delivery is set | Job summary with the tested SHA, Heroku release version, and both smoke checks | Production observation pending |
+| 13 | Continuous delivery | `.github/workflows/pipeline.yml` Deploy production job, `.github/scripts/deploy_production.sh` | Merge to `main` after the repository secret and variables in Continuous delivery are set | Job summary with the tested SHA, Heroku release version, and both smoke checks | Production observation pending |

@@ -70,7 +70,6 @@ jobs:
     if: "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    environment: production
     concurrency:
       group: waitwise-production
       cancel-in-progress: false
