@@ -208,14 +208,26 @@ def test_repeated_discovery_keeps_the_place_id_and_its_wait_report(app, client, 
 
     first = client.get("/?location=Berlin")
     assert "Café Einstein" in first.get_data(as_text=True)
+    attempted_at = "2026-02-02T02:02:02+00:00"
+    succeeded_at = "2026-01-01T01:01:01+00:00"
     with app.app_context():
         place = db.session.scalar(select(Place).where(Place.provider_id == "node/42"))
         place_id = place.id
         assert place.opening_hours["friday"] == [["09:00", "17:00"]]
+        place.provider_metadata = {
+            **dict(place.provider_metadata or {}),
+            "refresh_attempted_at": attempted_at,
+            "refresh_succeeded_at": succeeded_at,
+        }
+        db.session.commit()
 
     posted = client.post(f"/places/{place_id}/reports", data={"wait_minutes": "15"})
     assert posted.status_code == 302
     assert posted.headers["Location"].endswith(f"/places/{place_id}")
+    with app.app_context():
+        report_id = db.session.scalar(
+            select(WaitReport.id).where(WaitReport.place_id == place_id)
+        )
 
     venues.venues[(BERLIN.latitude, BERLIN.longitude)] = [
         venue_element(42, "Café Einstein", hours="sunrise-sunset"),
@@ -228,8 +240,11 @@ def test_repeated_discovery_keeps_the_place_id_and_its_wait_report(app, client, 
         again = db.session.scalar(select(Place).where(Place.provider_id == "node/42"))
         assert again.id == place_id
         assert again.opening_hours["friday"] == [["09:00", "17:00"]]
+        assert again.provider_metadata["refresh_attempted_at"] == attempted_at
+        assert again.provider_metadata["refresh_succeeded_at"] == succeeded_at
         reports = db.session.scalars(select(WaitReport).where(WaitReport.place_id == place_id)).all()
         assert len(reports) == 1
+        assert reports[0].id == report_id
         assert reports[0].wait_minutes == 15
         assert reports[0].source == "crowd"
         count = db.session.scalar(
@@ -409,7 +424,8 @@ def test_collector_refreshes_discovered_venues_after_commit(app, discovery):
                 metadata = json.loads(metadata)
             assert row.id == payload["place_id"]
             if payload["place_id"] == place_id:
-                assert metadata["refreshed_at"]
+                assert metadata["refresh_attempted_at"]
+                assert metadata["refresh_succeeded_at"]
             published.append(payload)
 
         def close(self):
@@ -423,7 +439,8 @@ def test_collector_refreshes_discovered_venues_after_commit(app, discovery):
     with app.app_context():
         saved = db.session.get(Place, place_id)
         assert saved.opening_hours["monday"] == [["10:00", "18:00"]]
-        assert saved.provider_metadata["refreshed_at"]
+        assert saved.provider_metadata["refresh_attempted_at"]
+        assert saved.provider_metadata["refresh_succeeded_at"]
 
 
 def test_discovery_refresh_is_bounded_and_a_batch_failure_keeps_saved_rows(app, client):
@@ -432,7 +449,7 @@ def test_discovery_refresh_is_bounded_and_a_batch_failure_keeps_saved_rows(app, 
             osm_id = 900000 + offset
             metadata = {"attribution": "© OpenStreetMap contributors, ODbL"}
             if offset < 3:
-                metadata["refreshed_at"] = f"2026-01-{offset + 1:02d}T00:00:00+00:00"
+                metadata["refresh_attempted_at"] = f"2026-01-{offset + 1:02d}T00:00:00+00:00"
             db.session.add(
                 Place(
                     slug=f"osm-node-{osm_id}",
@@ -459,14 +476,114 @@ def test_discovery_refresh_is_bounded_and_a_batch_failure_keeps_saved_rows(app, 
     elements = curated_elements()
     places = PlacesClientMock(elements, fail_on_call=2)
     weather = WeatherClientMock(reading=weather_reading())
-    assert run_collection(places_client=places, weather_client=weather, publisher=InMemoryBrokerFake()) == 1
+    broker = InMemoryBrokerFake()
+    assert run_collection(places_client=places, weather_client=weather, publisher=broker) == 1
     assert len(places.calls) == 2
+    published_ids = [item["payload"]["place_id"] for item in broker.published]
     with app.app_context():
         kept = db.session.scalar(select(func.count()).select_from(Place).where(Place.provider_id == "node/900003"))
         assert kept == 1
+        for provider_id in target_ids:
+            row = db.session.scalar(select(Place).where(Place.provider_id == provider_id))
+            assert row.provider_metadata["refresh_attempted_at"]
+            assert "refresh_succeeded_at" not in row.provider_metadata
+            assert row.id not in published_ids
+        untouched = db.session.scalar(select(Place).where(Place.provider_id == "node/900001"))
+        assert untouched.provider_metadata["refresh_attempted_at"] == "2026-01-02T00:00:00+00:00"
+        assert "refresh_succeeded_at" not in untouched.provider_metadata
         curated = db.session.scalar(select(Place).where(Place.provider_id == CURATED_PLACES[0].provider_id))
         curated_id = curated.id
     page = client.get(f"/places/{curated_id}")
     assert page.status_code == 200
     posted = client.post(f"/places/{curated_id}/reports", data={"wait_minutes": "4"})
     assert posted.status_code == 302
+
+
+def test_venue_11_is_selected_after_the_first_ten_fail(app):
+    with app.app_context():
+        for offset in range(11):
+            osm_id = 910001 + offset
+            db.session.add(
+                Place(
+                    slug=f"osm-node-{osm_id}",
+                    name=f"Venue {osm_id}",
+                    category="Coffee shop",
+                    time_zone="Europe/Berlin",
+                    is_demo=False,
+                    provider="openstreetmap",
+                    provider_id=f"node/{osm_id}",
+                    latitude=52.5,
+                    longitude=13.4,
+                    opening_hours={"friday": [["09:00", "17:00"]]} if offset == 0 else None,
+                    provider_metadata={"attribution": "© OpenStreetMap contributors, ODbL"},
+                    created_at=NOW,
+                )
+            )
+        db.session.commit()
+        first = [place.provider_id for place in discovery_refresh_targets(db.session)]
+    assert first == [f"node/{910001 + offset}" for offset in range(10)]
+    assert "node/910011" not in first
+
+    elements = curated_elements()
+    elements["node/910001"] = {"type": "node", "id": 910001}
+    broker = InMemoryBrokerFake()
+    places = PlacesClientMock(elements)
+    weather = WeatherClientMock(reading=weather_reading())
+    assert run_collection(places_client=places, weather_client=weather, publisher=broker) == 1
+    published_ids = [item["payload"]["place_id"] for item in broker.published]
+    with app.app_context():
+        for offset in range(10):
+            row = db.session.scalar(select(Place).where(Place.provider_id == f"node/{910001 + offset}"))
+            assert row.provider_metadata["refresh_attempted_at"]
+            assert "refresh_succeeded_at" not in row.provider_metadata
+            assert row.id not in published_ids
+        failed = db.session.scalar(select(Place).where(Place.provider_id == "node/910001"))
+        assert failed.opening_hours["friday"] == [["09:00", "17:00"]]
+        waiting = db.session.scalar(select(Place).where(Place.provider_id == "node/910011"))
+        assert "refresh_attempted_at" not in (waiting.provider_metadata or {})
+        second = [place.provider_id for place in discovery_refresh_targets(db.session)]
+    assert second[0] == "node/910011"
+
+
+def test_location_search_without_a_provider_url_stays_usable(app, client, monkeypatch):
+    monkeypatch.delenv("NOMINATIM_URL", raising=False)
+
+    def reject_network(*args, **kwargs):
+        raise AssertionError("location search called a provider")
+
+    monkeypatch.setattr("waitwise.providers.http.requests.request", reject_network)
+    for key in ("geocoder", "venue_source", "time_zone_resolver"):
+        app.extensions.pop(key, None)
+    try:
+        page = client.get("/?location=Berlin")
+        assert page.status_code == 200
+        body = page.get_data(as_text=True)
+        assert "Location search is not configured" in body
+        assert "NOMINATIM_URL" in body
+        assert "temporarily unavailable" not in body
+        demo = client.get("/demo")
+        assert demo.status_code == 200
+        with app.app_context():
+            saved = Place(
+                slug="saved-cafe",
+                name="Saved Cafe",
+                category="Coffee shop",
+                time_zone="Europe/Berlin",
+                is_demo=False,
+                provider="openstreetmap",
+                provider_id="node/880001",
+                latitude=52.5,
+                longitude=13.4,
+                created_at=NOW,
+            )
+            db.session.add(saved)
+            db.session.commit()
+            place_id = saved.id
+        detail = client.get(f"/places/{place_id}")
+        assert detail.status_code == 200
+        assert "Saved Cafe" in detail.get_data(as_text=True)
+        posted = client.post(f"/places/{place_id}/reports", data={"wait_minutes": "6"})
+        assert posted.status_code == 302
+    finally:
+        for key in ("geocoder", "venue_source", "time_zone_resolver"):
+            app.extensions.pop(key, None)

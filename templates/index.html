@@ -12,7 +12,10 @@
   <p class="help">Search runs when you submit. Coverage follows the map data, for any country the providers know.</p>
   <p class="nav-link"><a href="{{ url_for('web.demo') }}">Try the demo</a> to browse fictional seed places.</p>
 
-  {% if result.status == 'unknown' %}
+  {% if result.status == 'unconfigured' %}
+    <h1>Location search is not configured</h1>
+    <p class="empty" role="status">Location search needs a geocoding provider. Set NOMINATIM_URL to a Nominatim-compatible search URL. Saved places and the demo directory remain available.</p>
+  {% elif result.status == 'unknown' %}
     <h1>Unknown location</h1>
     <p class="empty" role="status">No location matched “{{ result.location }}”. Try a city, neighborhood, or postal code, and include the region or country when the name is used in more than one place.</p>
   {% elif result.status == 'choices' %}

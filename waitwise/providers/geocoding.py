@@ -1,26 +1,30 @@
 """Geocoding adapter for a submitted city, neighborhood, or postal code.
 
-The default provider is the public Nominatim search service. Its usage policy
-(https://operations.osmfoundation.org/policies/nominatim/) allows at most one
-request per second, requires an identifying User-Agent, requires visible
-attribution, and requires cached results. Autocomplete and bulk lookup are
-forbidden, so this client runs only when a search is submitted. Set
-NOMINATIM_URL to point at another Nominatim service without changing code.
-Results are © OpenStreetMap contributors, ODbL.
+Location search stays off until NOMINATIM_URL names a Nominatim-compatible
+search endpoint. There is no implicit public URL. The public Nominatim
+service (https://operations.osmfoundation.org/policies/nominatim/) allows
+at most one request per second, requires an identifying User-Agent, requires
+visible attribution, and requires cached results. When that host is selected,
+every geocoder instance in this process shares that limit. Autocomplete and
+bulk lookup are forbidden, so this client runs only when a search is
+submitted. Results are © OpenStreetMap contributors, ODbL.
 """
 
 from dataclasses import dataclass
 import os
 import threading
 import time
+from urllib.parse import urlsplit
 
 from waitwise.providers.cache import TtlCache
 from waitwise.providers.http import ProviderError, request_json
 
-DEFAULT_NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+PUBLIC_NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+PUBLIC_NOMINATIM_HOST = "nominatim.openstreetmap.org"
 GEOCODE_RESULT_LIMIT = 5
 CACHE_TTL_SECONDS = 600
 MIN_INTERVAL_SECONDS = 1.0
+_public_pacing = {"last": None, "lock": threading.Lock()}
 
 
 @dataclass(frozen=True)
@@ -35,9 +39,23 @@ class GeocodeHit:
     longitude: float
 
 
+class GeocoderNotConfigured(Exception):
+    """NOMINATIM_URL is empty, so location search cannot call a provider."""
+
+
 def nominatim_url() -> str:
-    configured = os.environ.get("NOMINATIM_URL", "").strip()
-    return configured or DEFAULT_NOMINATIM_URL
+    """Return the configured search URL, or an empty string when unset."""
+    return os.environ.get("NOMINATIM_URL", "").strip()
+
+
+def is_public_nominatim(url: str) -> bool:
+    """True when the URL points at the public Nominatim host."""
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    return parts.scheme in {"http", "https"} and host == PUBLIC_NOMINATIM_HOST
 
 
 class NominatimGeocoder:
@@ -49,8 +67,6 @@ class NominatimGeocoder:
         self.cache = cache or TtlCache(CACHE_TTL_SECONDS)
         self.min_interval = min_interval
         self._clock = clock or time.monotonic
-        self._last_request = None
-        self._lock = threading.Lock()
 
     def geocode(self, query: str) -> list[GeocodeHit]:
         key = " ".join(query.split()).casefold()
@@ -67,7 +83,12 @@ class NominatimGeocoder:
     def _load(self, query: str):
         if self.fetch is not None:
             return self.fetch(query)
-        self._pace()
+        if not self.url:
+            raise GeocoderNotConfigured(
+                "Location search needs NOMINATIM_URL set to a Nominatim-compatible search URL."
+            )
+        if is_public_nominatim(self.url):
+            _pace_public_nominatim(self._clock, self.min_interval)
         return request_json(
             "GET",
             self.url,
@@ -81,18 +102,26 @@ class NominatimGeocoder:
             allow_list=True,
         )
 
-    def _pace(self) -> None:
-        """Keep live requests at or below one per second for this process."""
-        if self.min_interval <= 0:
-            return
-        with self._lock:
-            now = self._clock()
-            if self._last_request is not None:
-                wait = self.min_interval - (now - self._last_request)
-                if wait > 0:
-                    time.sleep(wait)
-                    now = self._clock()
-            self._last_request = now
+
+def _pace_public_nominatim(clock, min_interval: float) -> None:
+    """Keep public Nominatim requests at one per second for every instance.
+
+    The lock and last-request time are shared by every NominatimGeocoder in
+    this process. The Procfile runs one web worker, so that covers the app.
+    """
+    if min_interval <= 0:
+        return
+    with _public_pacing["lock"]:
+        now = clock()
+        last = _public_pacing["last"]
+        if last is not None:
+            wait = min_interval - (now - last)
+            if wait > 0:
+                time.sleep(wait)
+                now = clock()
+                if now < last + min_interval:
+                    now = last + min_interval
+        _public_pacing["last"] = now
 
 
 def parse_nominatim_results(payload) -> list[GeocodeHit]:

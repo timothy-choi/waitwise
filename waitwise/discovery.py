@@ -14,7 +14,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from waitwise.collector import upsert_place
 from waitwise.models import Place
-from waitwise.providers.geocoding import GeocodeHit
+from waitwise.providers.geocoding import GeocodeHit, GeocoderNotConfigured
 from waitwise.providers.http import ProviderError
 from waitwise.providers.venues import normalize_discovered
 
@@ -70,6 +70,8 @@ def search_area(session, *, location: str, choice_id: str, name_query: str, geoc
 
     try:
         hits = list(geocoder.geocode(location_text))
+    except GeocoderNotConfigured:
+        return AreaSearch("unconfigured", location_text, None, "", [], [], name_text, 0)
     except ProviderError:
         return AreaSearch("unavailable", location_text, None, "", [], [], name_text, 0)
     if not hits:

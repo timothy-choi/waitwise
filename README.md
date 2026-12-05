@@ -99,11 +99,12 @@ These request bodies are rejected with status 400 and do not insert a row: missi
 
 The homepage accepts a city, neighborhood, or postal code. WaitWise geocodes that text only after the form is submitted, then searches for nearby venues. When more than one area matches, the page lists each choice with its region and country when the geocoder sent them. The name field on the result page filters that area's venues.
 
-The page distinguishes three outcomes:
+The page distinguishes these outcomes:
 
+- Location search is not configured: `NOMINATIM_URL` is unset. The page says so and does not call a geocoder. `/demo` and saved place pages still open, and wait reports can still be submitted.
 - Unknown location: the geocoder returned no match.
 - No matching venues: the area was found and the venue search returned nothing, or the name filter matched nothing.
-- Temporary provider failure: Nominatim or Overpass did not answer. Saved place pages still open, and wait reports can still be submitted.
+- Temporary provider failure: the configured geocoder or Overpass did not answer. Saved place pages still open, and wait reports can still be submitted.
 
 A new real venue shows an unavailable current estimate until a crowd report arrives in the last hour, and an unavailable recommendation until its opening hours are known and the analyzer has enough reports. Searching the same venue again keeps its place id and its reports. Demo observations stay on `/demo`.
 
@@ -115,11 +116,12 @@ No API key and no paid provider are required.
 
 Nominatim usage policy: https://operations.osmfoundation.org/policies/nominatim/
 
-- Default search URL: `https://nominatim.openstreetmap.org/search`. Set `NOMINATIM_URL` to switch services without a code change.
-- At most one request per second, and only after a person submits a search. The page does not autocomplete.
+- `NOMINATIM_URL` is required before location search calls a provider. Leaving it unset shows a configuration message and does not use an implicit public Nominatim URL.
+- For a public deployment, set `NOMINATIM_URL` to a Nominatim-compatible `/search` endpoint the operator runs, or explicitly to `https://nominatim.openstreetmap.org/search`.
+- When that public host is selected, every geocoder instance in the web process shares one request per second. The Procfile starts one Gunicorn web worker, so the limit covers the app. Do not add web workers while `NOMINATIM_URL` points at that host. Searches run only after a person submits the form. The page does not autocomplete.
 - Results are cached for 10 minutes. At most 5 choices are shown.
 - The request uses the WaitWise User-Agent. Do not send personal data; the query is the place text from the form.
-- Attribution is © OpenStreetMap contributors under the Open Database License, shown in the page footer.
+- Attribution is © OpenStreetMap contributors under the Open Database License, shown in the page footer. A self-hosted or other compatible Nominatim URL is the configuration to use when the single-worker public limit is not the intended deployment.
 
 Overpass venue search uses the same interpreters as the collector. `WAITWISE_OVERPASS_URLS` is a comma-separated override. The public `overpass-api.de` instance is aimed at OpenStreetMap community use and discourages interactive website traffic, so each search is one small cached query and the URL list can move to another interpreter.
 
@@ -130,7 +132,7 @@ Overpass venue search uses the same interpreters as the collector. `WAITWISE_OVE
 - Unknown or unsupported opening hours are stored as unknown. A later refresh that cannot parse hours keeps the last valid week.
 - Each venue's IANA time zone comes from its coordinates through the offline `timezonefinder` dataset. A coordinate with no usable zone is skipped.
 
-The collector still refreshes the curated places first. It then refreshes up to 10 discovered venues that are not in that curated set, oldest refresh first. It publishes `place_inputs_refreshed` only after that venue's refresh commits. If the discovered batch cannot be fetched, the curated rows that already committed stay, the command exits nonzero, and visitors can still open saved places.
+The collector still refreshes the curated places first. It then refreshes up to 10 discovered venues that are not in that curated set. Venues that have never been attempted come first, then the oldest `refresh_attempted_at`, then the place id. Selecting a venue records that attempt even when Overpass omits it or the element cannot be saved. `refresh_succeeded_at` changes only when that venue's refresh commits. The collector publishes `place_inputs_refreshed` only after that commit. Updating the attempt time alone publishes nothing. A later search keeps both timestamps, the place id, the reports, and the last valid opening hours. If the discovered batch cannot be fetched, the curated rows that already committed stay, the command exits nonzero, and visitors can still open saved places.
 
 ## Seed data
 
@@ -452,7 +454,7 @@ gunicorn "waitwise:create_app()" --bind 127.0.0.1:8000
 
 ## Place refresh events
 
-A place refresh is the successful commit of that place row, including its opening hours. The collector publishes `place_inputs_refreshed` after that commit. The payload carries `event_id`, `place_id`, and `refreshed_at` in UTC. Weather is stored later and is not a forecast input, so a weather failure still leaves the event in place when the hours were saved. A place that fails to save publishes nothing.
+A place refresh is the successful commit of that place row, including its opening hours. The collector publishes `place_inputs_refreshed` after that commit. The payload carries `event_id`, `place_id`, and `refreshed_at` in UTC. For a discovered venue, `refresh_attempted_at` is stored when the venue is selected, and `refresh_succeeded_at` is stored only in the commit that publishes. An attempt update by itself does not publish. Weather is stored later and is not a forecast input, so a weather failure still leaves the event in place when the hours were saved. A place that fails to save publishes nothing.
 
 The queue `waitwise.place_inputs_refreshed` is durable, and each message is persistent. The publisher waits for a broker confirm. When `RABBITMQ_URL` is unset, the collector does not publish and its exit status still depends only on the place and weather steps. When publishing is configured and a confirm fails, the command prints `FAIL publish`, exits nonzero, and leaves the committed place and weather rows in PostgreSQL. That run can therefore show a successful place commit and a failed publish. The next collector run saves the place again and publishes a new event id. The consumer writes one forecast per place, so the later event replaces the forecast only when its generation time is at least as new as the stored row.
 

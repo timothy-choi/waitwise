@@ -5,9 +5,12 @@ These tests do not call Nominatim, Overpass, or Open-Meteo.
 
 import pytest
 
+from waitwise.providers import geocoding as geocoding_module
 from waitwise.providers.cache import TtlCache
 from waitwise.providers.geocoding import (
     CACHE_TTL_SECONDS,
+    PUBLIC_NOMINATIM_URL,
+    GeocoderNotConfigured,
     NominatimGeocoder,
     parse_nominatim_results,
 )
@@ -92,19 +95,43 @@ def test_geocoder_caches_a_repeated_lookup():
     assert geocoder.cache.ttl_seconds == CACHE_TTL_SECONDS
 
 
-def test_nominatim_paces_live_requests(monkeypatch):
+def test_public_nominatim_is_paced_across_independent_instances(monkeypatch):
     slept = []
     monkeypatch.setattr("waitwise.providers.geocoding.time.sleep", lambda seconds: slept.append(seconds))
+    monkeypatch.setattr(
+        "waitwise.providers.geocoding.request_json",
+        lambda *args, **kwargs: [],
+    )
+    geocoding_module._public_pacing["last"] = None
     now = {"t": 50.0}
 
     def clock():
         return now["t"]
 
-    geocoder = NominatimGeocoder(fetch=lambda query: [], min_interval=1, clock=clock)
-    geocoder._pace()
+    first = NominatimGeocoder(url=PUBLIC_NOMINATIM_URL, clock=clock)
+    second = NominatimGeocoder(url="https://nominatim.openstreetmap.org/search?format=jsonv2", clock=clock)
+    assert first is not second
+    first.geocode("Berlin")
     now["t"] = 50.25
-    geocoder._pace()
+    second.geocode("Kyoto")
+    private = NominatimGeocoder(url="https://nominatim.example/search", clock=clock)
+    private.geocode("Paris")
     assert slept == [pytest.approx(0.75)]
+    geocoding_module._public_pacing["last"] = None
+
+
+def test_unset_nominatim_url_does_not_call_the_network(monkeypatch):
+    monkeypatch.delenv("NOMINATIM_URL", raising=False)
+    called = []
+    monkeypatch.setattr(
+        "waitwise.providers.geocoding.request_json",
+        lambda *args, **kwargs: called.append(args) or [],
+    )
+    geocoder = NominatimGeocoder()
+    assert geocoder.url == ""
+    with pytest.raises(GeocoderNotConfigured):
+        geocoder.geocode("Berlin")
+    assert called == []
 
 
 def test_request_json_accepts_an_array_only_when_asked(monkeypatch):
@@ -139,6 +166,9 @@ def test_overpass_urls_and_nominatim_url_are_configurable(monkeypatch):
         "https://overpass.example/interpreter",
         "https://backup.example/interpreter",
     )
+    monkeypatch.delenv("NOMINATIM_URL", raising=False)
+    unset = NominatimGeocoder(fetch=lambda query: [])
+    assert unset.url == ""
     monkeypatch.setenv("NOMINATIM_URL", "https://nominatim.example/search")
     geocoder = NominatimGeocoder(fetch=lambda query: [])
     assert geocoder.url == "https://nominatim.example/search"

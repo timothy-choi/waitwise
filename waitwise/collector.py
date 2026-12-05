@@ -7,8 +7,11 @@ Run it as its own process, with Flask stopped:
 It reads DATABASE_URL, refreshes a curated set of OpenStreetMap places, and
 stores one current Open-Meteo observation per place. Fictional seed places
 are not updated. After the curated places, it refreshes a bounded batch of
-venues saved by location search. Each of those publishes only after its
-refresh commits. A failure of that batch leaves the saved rows in place.
+venues saved by location search. A selected venue records a refresh
+attempt even when the provider omits it or the row cannot be saved. The
+success time is stored only when that venue's refresh commits, and the
+event is published only after that commit. An attempt update publishes
+nothing. A failure of that batch leaves the saved rows in place.
 
 A place refresh is committed when that place row, including its opening hours,
 is saved. Weather is stored afterward and is not a forecast input. When
@@ -61,6 +64,10 @@ def assign_opening_hours(place: Place, *, status: str, hours: dict | None) -> st
     return f"hours {status}; opening hours left unknown"
 
 
+REFRESH_ATTEMPTED_AT = "refresh_attempted_at"
+REFRESH_SUCCEEDED_AT = "refresh_succeeded_at"
+
+
 def upsert_place(session, record: NormalizedPlace) -> tuple[int, str]:
     """Insert or update one provider place. Does not commit."""
     place = session.scalar(
@@ -70,6 +77,9 @@ def upsert_place(session, record: NormalizedPlace) -> tuple[int, str]:
         )
     )
     created = place is None
+    previous = {}
+    if place is not None and isinstance(place.provider_metadata, dict):
+        previous = dict(place.provider_metadata)
     if place is None:
         place = Place(slug=record.slug, created_at=_utcnow(), is_demo=False)
         session.add(place)
@@ -91,6 +101,9 @@ def upsert_place(session, record: NormalizedPlace) -> tuple[int, str]:
         hours=record.opening_hours,
     )
     metadata = dict(record.metadata)
+    for key in (REFRESH_ATTEMPTED_AT, REFRESH_SUCCEEDED_AT):
+        if key in previous:
+            metadata[key] = previous[key]
     metadata["opening_hours_applied"] = record.hours_status == "ok"
     place.provider_metadata = metadata
     session.flush()
@@ -142,10 +155,11 @@ def discovery_refresh_targets(session) -> list[CuratedPlace]:
     """The oldest discovered venues, capped at one collector batch.
 
     Curated places and fictional demo rows are left to their own paths.
-    A missing refreshed_at sorts first, then the oldest stamp, then the place id.
+    A venue with no refresh attempt sorts first, then the oldest attempt,
+    then the place id.
     """
     curated_ids = [place.provider_id for place in CURATED_PLACES]
-    refreshed = Place.provider_metadata["refreshed_at"].astext
+    attempted = Place.provider_metadata[REFRESH_ATTEMPTED_AT].astext
     rows = session.scalars(
         select(Place)
         .where(
@@ -154,7 +168,7 @@ def discovery_refresh_targets(session) -> list[CuratedPlace]:
             Place.provider_id.is_not(None),
             Place.provider_id.not_in(curated_ids),
         )
-        .order_by(refreshed.asc().nulls_first(), Place.id.asc())
+        .order_by(attempted.asc().nulls_first(), Place.id.asc())
         .limit(DISCOVERY_REFRESH_BATCH)
     ).all()
     targets = []
@@ -349,18 +363,26 @@ def _refresh_discovered_places(places_client, publisher, saved: list, failures: 
     if not targets:
         return
     print(f"Refreshing {len(targets)} discovered place(s).")
+    _record_refresh_attempts(targets)
     try:
         elements, endpoint, endpoint_failures = places_client.fetch_elements(targets)
     except ProviderError as exc:
         message = f"FAIL discovered places: {exc}"
         failures.append(message)
         print(message)
-        print("Previously saved places were left unchanged.")
+        print(
+            "Saved place rows were kept. The refresh attempt was recorded "
+            "and nothing was published for this batch."
+        )
         return
     except ValueError as exc:
         message = f"FAIL discovered places: {exc}"
         failures.append(message)
         print(message)
+        print(
+            "Saved place rows were kept. The refresh attempt was recorded "
+            "and nothing was published for this batch."
+        )
         return
 
     for failure in endpoint_failures:
@@ -376,7 +398,7 @@ def _refresh_discovered_places(places_client, publisher, saved: list, failures: 
         try:
             record = normalize_element(curated, element)
             place_id, note = upsert_place(db.session, record)
-            _stamp_refresh(place_id)
+            _stamp_refresh_success(place_id)
             db.session.commit()
         except ValueError as exc:
             db.session.rollback()
@@ -395,10 +417,29 @@ def _refresh_discovered_places(places_client, publisher, saved: list, failures: 
         _publish_refresh(publisher, place_id, curated.provider_id, failures)
 
 
-def _stamp_refresh(place_id: int) -> None:
+def _record_refresh_attempts(targets: list[CuratedPlace]) -> None:
+    """Commit one attempt time for the selected venues. This does not publish."""
+    attempted_at = _utcnow().isoformat()
+    provider_ids = [place.provider_id for place in targets]
+    rows = db.session.scalars(
+        select(Place).where(
+            Place.provider == PLACE_PROVIDER,
+            Place.provider_id.in_(provider_ids),
+        )
+    ).all()
+    for row in rows:
+        metadata = dict(row.provider_metadata or {})
+        metadata[REFRESH_ATTEMPTED_AT] = attempted_at
+        row.provider_metadata = metadata
+    db.session.commit()
+    print(f"Recorded refresh attempts for {len(rows)} discovered place(s).")
+
+
+def _stamp_refresh_success(place_id: int) -> None:
+    """Mark a successful refresh. The caller commits this with the place row."""
     place = db.session.get(Place, place_id)
     metadata = dict(place.provider_metadata or {})
-    metadata["refreshed_at"] = _utcnow().isoformat()
+    metadata[REFRESH_SUCCEEDED_AT] = _utcnow().isoformat()
     place.provider_metadata = metadata
 
 
