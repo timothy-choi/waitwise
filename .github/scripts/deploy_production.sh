@@ -46,7 +46,7 @@ text = sys.stdin.read()
 if key:
     text = text.replace(key, "[redacted]")
 text = re.sub(r"postgres(?:ql)?(?:\+[A-Za-z0-9]+)?://\S+", "postgresql://[redacted]", text)
-text = re.sub(r"amqp://\S+", "amqp://[redacted]", text)
+text = re.sub(r"amqps?://\S+", "amqp://[redacted]", text)
 text = re.sub(r"https://[^/\s]*@", "https://[redacted]@", text)
 text = re.sub(r"x-access-token:\S+", "x-access-token:[redacted]", text)
 text = re.sub(r"Bearer \S+", "Bearer [redacted]", text)
@@ -228,28 +228,43 @@ refresh_platform_state() {
 pending_count() {
   jq -s '
     def statuses:
-      if type == "array" then [.[] | .status // empty]
-      else [] end;
-    [.[0] | statuses] + [.[1] | statuses]
+      if type != "array" then
+        error("Heroku list was not an array of status records")
+      else
+        [.[] |
+          if (type != "object") or ((.status | type) != "string") then
+            error("Heroku list was not an array of status records")
+          else .status
+          end]
+      end;
+    (.[0] | statuses) + (.[1] | statuses)
       | map(select(. == "pending"))
       | length
   ' "$workdir/builds.json" "$workdir/releases.json"
 }
 
 wait_until_idle() {
-  local deadline=$((SECONDS + 600))
+  # Production waits up to ten minutes. Verification sets this to 0.
+  local deadline=$((SECONDS + ${WAITWISE_DEPLOY_IDLE_SECONDS:-600}))
   local pending
   echo "Waiting until Heroku has no pending build or release."
-  while (( SECONDS < deadline )); do
+  while true; do
     refresh_platform_state
-    pending="$(pending_count)"
+    if ! pending="$(pending_count)"; then
+      die "The Heroku build or release list had an unexpected shape, so this job did not create a release."
+    fi
+    if [[ ! "$pending" =~ ^[0-9]+$ ]]; then
+      die "The Heroku build or release list had an unexpected shape, so this job did not create a release."
+    fi
     if [[ "$pending" == "0" ]]; then
       return 0
+    fi
+    if (( SECONDS >= deadline )); then
+      die "A Heroku build or release is still pending, so this job did not create a release."
     fi
     echo "Heroku still has ${pending} pending build or release record(s)."
     sleep 15
   done
-  die "A Heroku build or release is still pending, so this job did not start another release."
 }
 
 resolve_current() {
@@ -288,26 +303,6 @@ resolve_current() {
   if [[ "$CURRENT_DESCRIPTION" =~ ^Deploy[[:space:]]([0-9a-fA-F]{40})$ ]]; then
     CURRENT_SHA="$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')"
   fi
-}
-
-print_limited_log() {
-  local url="$1"
-  local dest="$workdir/remote-log.txt"
-  local status
-  if [[ -z "$url" || "$url" == "null" ]]; then
-    echo "Heroku did not provide a command log."
-    return 0
-  fi
-  set +e
-  curl --silent --output "$dest" --max-time 60 "$url" 2>"$workdir/remote-log.err"
-  status=$?
-  set -e
-  if [[ "$status" -ne 0 || ! -s "$dest" ]]; then
-    echo "Heroku command log could not be downloaded."
-    return 0
-  fi
-  echo "Heroku command log (credentials redacted):"
-  sanitize_text <"$dest" | tail -n 80 || true
 }
 
 poll_status() {
@@ -440,7 +435,7 @@ git archive --format=tar.gz -o "$tarball" HEAD
 digest="$(sha256sum "$tarball" | awk '{print $1}')"
 checksum="SHA256:${digest}"
 
-call_api POST "/sources" "$workdir/source.json" "{}"
+call_api POST "/apps/${APP}/sources" "$workdir/source.json" "{}"
 get_url="$(jq -r '.source_blob.get_url // empty' "$workdir/source.json")"
 put_url="$(jq -r '.source_blob.put_url // empty' "$workdir/source.json")"
 if [[ -z "$get_url" || -z "$put_url" ]]; then
@@ -480,8 +475,8 @@ if ! poll_status "/apps/${APP}/builds/${build_id}" "$workdir/build.json" "$((SEC
 fi
 build_status="$POLLED_STATUS"
 if [[ "$build_status" == "failed" ]]; then
-  print_limited_log "$(jq -r '.output_stream_url // empty' "$workdir/build.json")"
-  die "The Heroku build failed."
+  echo "Heroku build ${build_id} failed. See that build on Heroku for details."
+  die "The Heroku build ${build_id} failed."
 fi
 if [[ "$build_status" != "succeeded" && "$build_status" != "successful" ]]; then
   die "The Heroku build ended with status ${build_status}."
@@ -503,7 +498,7 @@ fi
 release_status="$POLLED_STATUS"
 release_version="v$(jq -r '.version' "$workdir/release.json")"
 if [[ "$release_status" == "failed" ]]; then
-  print_limited_log "$(jq -r '.output_stream_url // empty' "$workdir/release.json")"
+  echo "Heroku release ${release_version} failed. See that release on Heroku for details."
   die "Heroku release ${release_version} failed. The Procfile release command runs alembic upgrade head, and this release stays off the current slot."
 fi
 if [[ "$release_status" != "succeeded" ]]; then
