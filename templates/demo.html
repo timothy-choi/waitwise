@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Demo places · WaitWise{% endblock %}
+{% block content %}
+<section class="panel">
+  <p class="nav-link"><a href="{{ url_for('web.index') }}">Find a place</a></p>
+  <h1>Demo places</h1>
+  <p class="banner">These places are fictional seed data. They stay separate from venues found by location search.</p>
+
+  <form class="search" method="get" action="{{ url_for('web.demo') }}" role="search">
+    <label for="q">Search demo places by name</label>
+    <div class="search-row">
+      <input id="q" name="q" type="search" value="{{ q }}" placeholder="Try harbor, clinic, or coffee">
+      <button type="submit">Search</button>
+    </div>
+  </form>
+
+  {% if places %}
+    <p class="result-count">{{ places|length }} fictional place{{ '' if places|length == 1 else 's' }}</p>
+    <ul class="place-list">
+      {% for place in places %}
+        <li>
+          <a href="{{ url_for('web.place_detail', place_id=place.id) }}">{{ place.name }}</a>
+          <span class="category">{{ place.category }}</span>
+          <span class="badge">Fictional demo</span>
+        </li>
+      {% endfor %}
+    </ul>
+  {% elif q %}
+    <p class="empty" role="status">No demo places match “{{ q }}”.</p>
+  {% else %}
+    <p class="empty" role="status">No fictional demo places are loaded. Run <code>flask --app waitwise seed</code>, then open this page again.</p>
+  {% endif %}
+</section>
+{% endblock %}

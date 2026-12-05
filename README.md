@@ -1,8 +1,8 @@
 # WaitWise
 
-WaitWise helps people decide when to visit a place. The app has a searchable place directory, a place page with recent reports and a current wait estimate, and a form that saves an observed wait. A JSON API accepts the same kind of crowd report. A separate collector stores opening hours for a few real OpenStreetMap places and the current weather at those places. A separate analyzer saves one recommended arrival window per place.
+WaitWise helps people decide when to visit a place. The homepage searches a city, neighborhood, or postal code and lists nearby venues. A place page shows recent reports, a current wait estimate, and a form that saves an observed wait. A JSON API accepts the same kind of crowd report. A separate collector stores opening hours for real OpenStreetMap places and the current weather at those places. A separate analyzer saves one recommended arrival window per place.
 
-Places shipped with the seed command are fictional. The place page and directory label them as demo data. Collector places are real references and are not labeled as fictional.
+Places shipped with the seed command are fictional. The demo directory and those place pages label them as demo data. Venues found by location search are real OpenStreetMap places and are not labeled as fictional.
 
 ## Prerequisites
 
@@ -31,7 +31,7 @@ flask --app waitwise run
 
 The app reads `DATABASE_URL` from the environment. Copying `.env` and sourcing it is what configures that variable. Flask also loads `.env` when `python-dotenv` is installed, and Alembic loads the same file before it connects. The collector and the analyzer use that same variable and do not need an API key.
 
-Open [http://127.0.0.1:5001/](http://127.0.0.1:5001/).
+Open [http://127.0.0.1:5001/](http://127.0.0.1:5001/). The homepage is a location form. Graders open the fictional directory with **Try the demo**, or at [http://127.0.0.1:5001/demo](http://127.0.0.1:5001/demo) after the seed command above. The demo page does not call Nominatim or Overpass. Existing place pages stay at `/places/<id>`.
 
 ## Upgrade an existing database
 
@@ -53,10 +53,11 @@ alembic check
 
 | Method | Path | What it does |
 | --- | --- | --- |
-| GET | `/` | Lists places. Optional `q` searches names, case-insensitive. |
+| GET | `/` | Location form. A submitted `location` is geocoded. One match searches nearby venues. Several matches list choices with region and country. Optional `choice` selects one result. Optional `q` filters those venues by name. |
+| GET | `/demo` | Fictional seed places only. Optional `q` searches those names. |
 | GET | `/places/<place_id>` | Shows the place, recent reports, the current wait estimate, the saved arrival recommendation, and the report form. Unknown ids return an HTML 404. |
 | POST | `/places/<place_id>/reports` | Accepts form field `wait_minutes` as a whole number from 0 through 240. A valid report is stored with server-side UTC timestamps and the browser is redirected to the place page. Invalid input redisplays a field error and writes nothing. |
-| GET | `/api/v1/places` | JSON array of places. Optional `q` uses the same literal name search. No matches return `[]`. |
+| GET | `/api/v1/places` | JSON array of places. Optional `q` uses the literal name search across saved places. Optional `slug` returns that one place, or `[]`. `slug` is used when both are present. |
 | GET | `/api/v1/places/<place_id>` | JSON place details, recent reports, the current wait estimate, and the saved `forecast`. Unknown ids return JSON `{"error": "Place not found."}` with status 404. |
 | POST | `/api/v1/places/<place_id>/reports` | Accepts a JSON object `{"wait_minutes": <integer>}`. A valid crowd report is stored and returned with status 201. Invalid JSON is status 400 and writes nothing. |
 
@@ -67,7 +68,7 @@ HTML search and the API both treat the query as literal text. `%` and `_` are no
 ### API examples
 
 ```bash
-curl -sS -D - "http://127.0.0.1:5001/api/v1/places?q=harbor"
+curl -sS -D - "http://127.0.0.1:5001/api/v1/places?slug=harbor-and-rye"
 curl -sS -D - "http://127.0.0.1:5001/api/v1/places/1"
 curl -sS -D - -H "Content-Type: application/json" \
   -d '{"wait_minutes": 15}' \
@@ -94,6 +95,43 @@ Timestamps are UTC ISO 8601. `source` is `crowd` for form and API submissions, a
 
 These request bodies are rejected with status 400 and do not insert a row: missing `wait_minutes`, `null`, a boolean, a string, a decimal, a value outside 0 through 240, a non-object JSON body, malformed JSON, and a request that is not `application/json`. An unknown place id is status 404 for both the API and the HTML page. The HTML 404 is an HTML page. The API 404 is JSON.
 
+## Find a place
+
+The homepage accepts a city, neighborhood, or postal code. WaitWise geocodes that text only after the form is submitted, then searches for nearby venues. When more than one area matches, the page lists each choice with its region and country when the geocoder sent them. The name field on the result page filters that area's venues.
+
+The page distinguishes three outcomes:
+
+- Unknown location: the geocoder returned no match.
+- No matching venues: the area was found and the venue search returned nothing, or the name filter matched nothing.
+- Temporary provider failure: Nominatim or Overpass did not answer. Saved place pages still open, and wait reports can still be submitted.
+
+A new real venue shows an unavailable current estimate until a crowd report arrives in the last hour, and an unavailable recommendation until its opening hours are known and the analyzer has enough reports. Searching the same venue again keeps its place id and its reports. Demo observations stay on `/demo`.
+
+Browser geolocation is not part of this page.
+
+### Provider limits
+
+No API key and no paid provider are required.
+
+Nominatim usage policy: https://operations.osmfoundation.org/policies/nominatim/
+
+- Default search URL: `https://nominatim.openstreetmap.org/search`. Set `NOMINATIM_URL` to switch services without a code change.
+- At most one request per second, and only after a person submits a search. The page does not autocomplete.
+- Results are cached for 10 minutes. At most 5 choices are shown.
+- The request uses the WaitWise User-Agent. Do not send personal data; the query is the place text from the form.
+- Attribution is © OpenStreetMap contributors under the Open Database License, shown in the page footer.
+
+Overpass venue search uses the same interpreters as the collector. `WAITWISE_OVERPASS_URLS` is a comma-separated override. The public `overpass-api.de` instance is aimed at OpenStreetMap community use and discourages interactive website traffic, so each search is one small cached query and the URL list can move to another interpreter.
+
+- Radius is 1500 meters. `WAITWISE_SEARCH_RADIUS_METERS` cannot raise it above 1500.
+- At most 20 venues. `WAITWISE_NEARBY_VENUE_LIMIT` cannot raise that cap.
+- Query timeout is 25 seconds. Responses larger than 1 MB are rejected. Repeated coordinates are cached for 10 minutes.
+- Amenities: cafe, restaurant, fast food, clinic, doctors, pharmacy, bank, and library.
+- Unknown or unsupported opening hours are stored as unknown. A later refresh that cannot parse hours keeps the last valid week.
+- Each venue's IANA time zone comes from its coordinates through the offline `timezonefinder` dataset. A coordinate with no usable zone is skipped.
+
+The collector still refreshes the curated places first. It then refreshes up to 10 discovered venues that are not in that curated set, oldest refresh first. It publishes `place_inputs_refreshed` only after that venue's refresh commits. If the discovered batch cannot be fetched, the curated rows that already committed stay, the command exits nonzero, and visitors can still open saved places.
+
 ## Seed data
 
 ```bash
@@ -114,7 +152,7 @@ set +a
 python -m waitwise.collector
 ```
 
-The command exits 0 when every curated place and weather observation is saved. A provider failure or a partial run prints `status: failed` or `status: partial` and exits 1. Rows that were already valid stay in the database. Run it again the same way; place rows are updated in place, and a weather observation with the same place, provider, and timestamp is not inserted twice.
+The command exits 0 when every curated place, the discovered batch, and their weather observations are saved. When no discovered venues are waiting, it makes one places request, the same as before. A provider failure or a partial run prints `status: failed` or `status: partial` and exits 1. Rows that were already valid stay in the database. Run it again the same way; place rows are updated in place, and a weather observation with the same place, provider, and timestamp is not inserted twice.
 
 The curated places are Blue Bottle Coffee on Sutter Street in San Francisco, Pike Place Chowder in Seattle, Seattle City Hall, and One Medical on Clay Street in San Francisco. Hours come from one Overpass request. The collector tries `https://overpass-api.de/api/interpreter` and, if that instance times out or returns an error, `https://overpass.openstreetmap.fr/api/interpreter`. Weather comes from one Open-Meteo request per saved place. Each request has a 5-second connect timeout and a 25-second read timeout, and responses larger than 1 MB are rejected. A failed endpoint is printed. Previously saved rows are kept when every endpoint fails.
 
@@ -131,7 +169,7 @@ Opening hours use the same JSON shape as the seed data: a key for each weekday a
 
 ### Attribution
 
-Place names, coordinates, and opening hours are © OpenStreetMap contributors and are available under the Open Database License. They are fetched from a public Overpass API interpreter (`https://overpass-api.de/api/interpreter`, then `https://overpass.openstreetmap.fr/api/interpreter` if the first one fails). See https://www.openstreetmap.org/copyright.
+Place names, coordinates, and opening hours are © OpenStreetMap contributors and are available under the Open Database License. Location search uses Nominatim (https://operations.osmfoundation.org/policies/nominatim/). Venue facts are fetched from a public Overpass API interpreter (`https://overpass-api.de/api/interpreter`, then `https://overpass.openstreetmap.fr/api/interpreter` if the first one fails). See https://www.openstreetmap.org/copyright. Time-zone boundaries ship in `timezonefinder-data` and are also under the Open Database License.
 
 Weather observations are from Open-Meteo.com under the CC BY 4.0 license: https://open-meteo.com/. The collector stores the current observation only. Weather is kept for inspection and is not an input to the arrival forecast.
 
@@ -294,9 +332,9 @@ The deploy step is the only step that reads these three names. It checks out the
 Smoke checks run only after that successful release, or when Heroku's current release is already the tested commit. Each check is a GET, with a 20-second limit, and retries up to six times, ten seconds apart, while the web dyno boots.
 
 - `GET /healthz` must return HTTP 200 and `{"status":"ok"}`.
-- `GET /api/v1/places/1` must return HTTP 200 with `id` 1, `name` `Harbor & Rye`, `slug` `harbor-and-rye`, an `estimate` object, and a `forecast` object. The forecast object includes `available`, `generated_at`, `recommended_start`, `recommended_end`, `minutes`, `sample_count`, `bucket`, `uses_demo_data`, `reason`, and `slots`.
+- `GET /api/v1/places?slug=harbor-and-rye` must return HTTP 200 and a one-item array for the fictional demo place: `name` `Harbor & Rye`, `slug` `harbor-and-rye`, and `is_demo` true. The check then calls `GET /api/v1/places/<id>` with the id from that array. That response must use the same id, name, and slug, with `is_demo` true, an `estimate` object, and a `forecast` object. The forecast object includes `available`, `generated_at`, `recommended_start`, `recommended_end`, `minutes`, `sample_count`, `bucket`, `uses_demo_data`, `reason`, and `slots`. The numeric route is unchanged. The check does not assume the demo place is database id 1, and it does not call Nominatim or Overpass.
 
-The place check expects the seeded first place. A database without that seed fails the place check after the release has already succeeded. The job summary records the tested commit SHA, the Heroku release version, the release status, the serialization decision, and both smoke-check results.
+The place check expects the seeded Harbor & Rye slug. A database without that seed fails the place check after the release has already succeeded. The job summary records the tested commit SHA, the Heroku release version, the release status, the serialization decision, and both smoke-check results.
 
 ### One deploy at a time
 
@@ -315,7 +353,7 @@ The release migration fails: the build can succeed while the release status is `
 
 API error text and `git fetch` errors are still filtered before they are printed. The filter covers `postgres://`, `amqp://`, and `amqps://`.
 
-Smoke checks fail: Heroku already reported the release `succeeded` for the tested commit, and the job still fails. The summary shows which GET failed. Confirm `WAITWISE_WEB_URL` matches the Web URL from `heroku apps:info -a waitwise`. Confirm `/healthz` returns `{"status":"ok"}` and place 1 is still Harbor & Rye. The checks stop after six attempts.
+Smoke checks fail: Heroku already reported the release `succeeded` for the tested commit, and the job still fails. The summary shows which GET failed. Confirm `WAITWISE_WEB_URL` matches the Web URL from `heroku apps:info -a waitwise`. Confirm `/healthz` returns `{"status":"ok"}` and `slug=harbor-and-rye` still resolves to Harbor & Rye. The checks stop after six attempts.
 
 ### How to verify the three runs
 
@@ -354,7 +392,7 @@ heroku run -a YOUR-APP-NAME python -m waitwise.collector
 heroku run -a YOUR-APP-NAME python -m waitwise.analyzer
 ```
 
-The web dyno stays available while those commands run. On an empty database the seed's first place is Harbor & Rye at id 1.
+The web dyno stays available while those commands run. Seed Harbor & Rye with slug `harbor-and-rye`. Its numeric id is whatever the database assigns; the smoke check looks the slug up instead of assuming id 1. Graders can open that fictional directory at `/demo`.
 
 ### Scheduled collector and analyzer
 

@@ -25,7 +25,7 @@ cat >"$tmp/curl" <<'PY'
 import json
 import os
 import sys
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 args = sys.argv[1:]
 method = "GET"
@@ -139,9 +139,10 @@ def current_release():
 
 def place():
     return {
-        "id": 1,
+        "id": 7,
         "name": "Harbor & Rye",
         "slug": "harbor-and-rye",
+        "is_demo": True,
         "estimate": {"minutes": 12, "sample_count": 2, "latest_observed_at": None},
         "forecast": {
             "available": True,
@@ -284,7 +285,22 @@ if method == "GET" and path == "/apps/waitwise/slugs/slug-new":
 if host == "waitwise.example" and path == "/healthz":
     emit(200, {"status": "ok"})
 
-if host == "waitwise.example" and path == "/api/v1/places/1":
+if host == "waitwise.example" and path == "/api/v1/places":
+    slug = (parse_qs(parsed.query).get("slug") or [""])[0]
+    if slug == "harbor-and-rye":
+        row = place()
+        emit(
+            200,
+            [{
+                "id": row["id"],
+                "slug": row["slug"],
+                "name": row["name"],
+                "is_demo": True,
+            }],
+        )
+    emit(200, [])
+
+if host == "waitwise.example" and path == "/api/v1/places/7":
     emit(200, place())
 
 sys.stderr.write(f"unexpected mock request {method} {host} {path}\n")
@@ -399,7 +415,7 @@ for needle in (
     sha,
     "Heroku release: v12",
     "HTTP 200 status=ok",
-    "HTTP 200 id=1 slug=harbor-and-rye name=Harbor & Rye",
+    "HTTP 200 slug=harbor-and-rye id=7 name=Harbor & Rye",
     "Outcome: succeeded",
 ):
     if needle not in summary:
@@ -416,6 +432,12 @@ if ! grep -F -q "PUT sources.example /put" "$CASE_DIR/calls.log"; then
 fi
 if ! grep -F -q "GET api.heroku.com /apps/waitwise/slugs/slug-new" "$CASE_DIR/calls.log"; then
   fail_case "happy path did not read the release slug"
+fi
+if ! grep -F -q "GET waitwise.example /api/v1/places/7" "$CASE_DIR/calls.log"; then
+  fail_case "happy path did not open the place id resolved from the demo slug"
+fi
+if grep -F -q "GET waitwise.example /api/v1/places/1" "$CASE_DIR/calls.log"; then
+  fail_case "happy path assumed Harbor & Rye is database id 1"
 fi
 assert_no_raw_logs
 echo "happy path ok"
