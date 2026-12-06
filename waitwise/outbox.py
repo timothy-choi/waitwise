@@ -155,7 +155,12 @@ def _mark_sent(event_id: str, moment: datetime) -> None:
 def _backoff_seconds(attempts: int) -> float:
     if attempts < 1:
         return 1.0
-    return min(MAX_BACKOFF_SECONDS, float(2**attempts))
+    # Stop at the exponent whose power already reaches the cap. float(2**attempts)
+    # raises OverflowError once attempts is large, and that would roll back the claim.
+    cap = int(MAX_BACKOFF_SECONDS)
+    exponent_cap = 0 if cap <= 1 else (cap - 1).bit_length()
+    exponent = min(attempts, exponent_cap)
+    return min(MAX_BACKOFF_SECONDS, float(2**exponent))
 
 
 def _as_utc(value: datetime) -> datetime:
