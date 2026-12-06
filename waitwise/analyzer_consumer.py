@@ -11,9 +11,14 @@ event is rejected without requeue. The first failed forecast write is
 requeued after a short pause. If that redelivery fails again, the consumer
 rejects it without requeue and logs outcome=retry_exhausted. A later collector
 refresh or the hourly analyzer still recomputes the place.
+
+The same process relays the PostgreSQL outbox. One daemon thread publishes
+pending wait.reported rows with the existing publisher. The main thread
+consumes. The web request does not publish and does not start a thread.
 """
 
 import os
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -34,7 +39,31 @@ def main() -> int:
     if not os.environ.get("RABBITMQ_URL", "").strip():
         print("FAIL setup: RABBITMQ_URL is not set")
         return 1
-    return serve()
+    from waitwise import create_app
+
+    try:
+        app = create_app()
+    except RuntimeError as exc:
+        print(f"FAIL setup: {exc}")
+        return 1
+    stop = threading.Event()
+    relay = threading.Thread(
+        target=_relay,
+        args=(app, stop),
+        name="waitwise-outbox-relay",
+        daemon=True,
+    )
+    relay.start()
+    try:
+        return serve(app=app)
+    finally:
+        stop.set()
+
+
+def _relay(app, stop: threading.Event) -> None:
+    from waitwise.outbox import run_outbox_relay
+
+    run_outbox_relay(app, stop)
 
 
 def serve(
@@ -45,6 +74,7 @@ def serve(
     stop_after: int | None = None,
     idle_seconds: float = 30.0,
     requeue_delay_seconds: float = 1.0,
+    app=None,
 ) -> int:
     """Consume place refresh events until the process is stopped.
 
@@ -63,13 +93,14 @@ def serve(
         print("FAIL setup: RABBITMQ_QUEUE is empty")
         return 1
 
-    from waitwise import create_app
+    if app is None:
+        from waitwise import create_app
 
-    try:
-        app = create_app()
-    except RuntimeError as exc:
-        print(f"FAIL setup: {exc}")
-        return 1
+        try:
+            app = create_app()
+        except RuntimeError as exc:
+            print(f"FAIL setup: {exc}")
+            return 1
 
     connection = None
     channel = None

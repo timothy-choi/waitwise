@@ -19,7 +19,12 @@
     denied: "Location access was denied. Your location was not sent. Enter a city, neighborhood, or postal code instead.",
     unavailable: "Your location is unavailable. Your location was not sent. Enter a city, neighborhood, or postal code instead.",
     invalid: "Those coordinates cannot be used. Enter a city, neighborhood, or postal code instead.",
+    retry: "Venue search did not finish. Try again, or search by city, neighborhood, or postal code.",
   };
+
+  function waitWiseFragment(html) {
+    return typeof html === "string" && html.indexOf("data-nearby-status=") !== -1;
+  }
 
   function startLookup(env) {
     var status = env.onStatus || function () {};
@@ -47,17 +52,27 @@
             }),
           }).then(function (response) {
             return response.text().then(function (html) {
-              if (response.status === 400) {
+              var fragment = waitWiseFragment(html);
+              if (fragment && response.status === 400) {
                 status(messages.invalid);
-              } else {
-                status("");
+                results(html);
+                resolve("invalid");
+                return;
               }
-              results(html);
-              resolve(response.status === 400 ? "invalid" : "granted");
+              if (fragment && (response.status === 200 || response.status === 503)) {
+                status("");
+                results(html);
+                resolve(response.status === 503 ? "unavailable" : "granted");
+                return;
+              }
+              status(messages.retry);
+              results("");
+              resolve("retry");
             });
           }).catch(function () {
-            status(messages.unavailable);
-            resolve("unavailable");
+            status(messages.retry);
+            results("");
+            resolve("retry");
           });
         },
         function (error) {

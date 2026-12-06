@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
@@ -16,7 +17,8 @@ from tests.integration.fixtures import curated_elements, weather_reading
 from waitwise.analyzer import recompute_place, run_analyzer
 from waitwise.analyzer_consumer import serve
 from waitwise.collector import run_collection
-from waitwise.models import Forecast, Place, WaitReport, db
+from waitwise.models import Forecast, OutboxEvent, Place, WaitReport, db
+from waitwise.outbox import relay_pending
 from waitwise.providers.http import ProviderError
 from waitwise.providers.places import CURATED_PLACES
 from waitwise.publishing import RabbitMQPublisher, open_connection
@@ -430,8 +432,13 @@ def test_committed_reports_publish_wait_reported_and_refresh_the_forecast(
 
     assert html.status_code == 302
     assert api_response.status_code == 201
+    assert "published wait.reported" not in capsys.readouterr().out
+    assert _queue_depth(url) == 0
+    with app.app_context():
+        assert relay_pending(now=NOW) == 2
+        db.session.remove()
     published = capsys.readouterr().out
-    assert f"published wait.reported event_id=" in published
+    assert "published wait.reported event_id=" in published
     assert f"place_id={html_place}" in published
     assert f"place_id={json_place}" in published
     assert _queue_depth(url) == 2
@@ -497,41 +504,115 @@ def test_invalid_reports_publish_nothing(app, client, monkeypatch):
     assert _queue_depth(url) == 0
     with app.app_context():
         assert db.session.scalar(select(func.count()).select_from(WaitReport)) == 0
+        assert db.session.scalar(select(func.count()).select_from(OutboxEvent)) == 0
         db.session.remove()
 
 
-def test_broker_failure_after_commit_keeps_the_report(app, client, monkeypatch, capsys):
+def test_report_returns_while_broker_confirmation_stalls(app, client, monkeypatch, capsys):
     monkeypatch.setattr("waitwise.web._utcnow", lambda: NOW)
     html_place = _insert_place(app, slug="broker-down-place", name="Broker Down Cafe")
     json_place = _insert_place(app, slug="broker-down-api", name="Broker Down API")
+    blocked = {"calls": 0}
+
+    class _StallingPublisher:
+        def publish(self, event_name: str, payload: dict) -> None:
+            blocked["calls"] += 1
+            time.sleep(2)
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "waitwise.publishing.publisher_from_environment",
+        lambda *args, **kwargs: _StallingPublisher(),
+    )
     monkeypatch.setattr(
         "waitwise.publishing.publisher_for_request",
-        lambda: _SecretFailingPublisher(),
+        lambda *args, **kwargs: _StallingPublisher(),
     )
 
+    started = time.monotonic()
     html = client.post(f"/places/{html_place}/reports", data={"wait_minutes": "9"})
+    html_elapsed = time.monotonic() - started
+    started = time.monotonic()
     api_response = client.post(
         f"/api/v1/places/{json_place}/reports",
         json={"wait_minutes": 11},
     )
+    api_elapsed = time.monotonic() - started
 
     assert html.status_code == 302
     assert api_response.status_code == 201
-    output = capsys.readouterr().out
-    assert output.count("FAIL publish wait.reported") == 2
-    assert output.count("outcome=broker_unavailable") == 2
-    assert "super-secret-password" not in output
-    assert "amqp://" not in output
-    assert "broker.internal" not in output
+    assert html_elapsed < 1.0
+    assert api_elapsed < 1.0
+    assert blocked["calls"] == 0
+    assert "super-secret-password" not in capsys.readouterr().out
     with app.app_context():
         saved = db.session.scalars(select(WaitReport.wait_minutes).order_by(WaitReport.wait_minutes)).all()
         assert saved == [9, 11]
+        queued = db.session.scalars(select(OutboxEvent).order_by(OutboxEvent.place_id)).all()
+        assert len(queued) == 2
+        assert [row.sent_at for row in queued] == [None, None]
+        event_ids = [row.event_id for row in queued]
+        assert relay_pending(publisher=_SecretFailingPublisher(), now=NOW) == 0
+        failed = capsys.readouterr().out
+        assert failed.count("FAIL publish wait.reported") == 2
+        assert "outcome=broker_unavailable" in failed
+        assert "super-secret-password" not in failed
+        assert "amqp://" not in failed
+        assert "broker.internal" not in failed
+        db.session.expire_all()
+        retried = db.session.scalars(select(OutboxEvent).order_by(OutboxEvent.place_id)).all()
+        assert [row.event_id for row in retried] == event_ids
+        assert [row.sent_at for row in retried] == [None, None]
+        assert [row.attempts for row in retried] == [1, 1]
+        assert all(row.next_attempt_at > NOW for row in retried)
+        early = _RecordingPublisher()
+        assert relay_pending(publisher=early, now=NOW) == 0
+        assert early.published == []
+        ready_at = max(row.next_attempt_at for row in retried)
+        recorder = _RecordingPublisher()
+        assert relay_pending(publisher=recorder, now=ready_at) == 2
+        assert [payload["event_id"] for _name, payload in recorder.published] == event_ids
+        db.session.expire_all()
+        sent = db.session.scalars(select(OutboxEvent).order_by(OutboxEvent.place_id)).all()
+        assert [row.event_id for row in sent] == event_ids
+        assert all(row.sent_at is not None for row in sent)
+        assert db.session.scalar(select(func.count()).select_from(WaitReport)) == 2
+        db.session.remove()
+
+
+def test_unset_broker_saves_the_report_without_an_outbox_row(app, client, monkeypatch):
+    monkeypatch.setattr("waitwise.web._utcnow", lambda: NOW)
+    monkeypatch.delenv("RABBITMQ_URL", raising=False)
+    place_id = _insert_place(app, slug="no-broker-place", name="No Broker Cafe")
+
+    response = client.post(f"/places/{place_id}/reports", data={"wait_minutes": "4"})
+
+    assert response.status_code == 302
+    with app.app_context():
+        assert db.session.scalar(select(func.count()).select_from(WaitReport)) == 1
+        assert db.session.scalar(select(func.count()).select_from(OutboxEvent)) == 0
         db.session.remove()
 
 
 class _SecretFailingPublisher:
     def publish(self, event_name: str, payload: dict) -> None:
         raise RuntimeError("amqp://waitwise:super-secret-password@broker.internal:5672/vhost")
+
+    def close(self) -> None:
+        return None
+
+
+class _RecordingPublisher:
+    def __init__(self):
+        self.published = []
+
+    def publish(self, event_name: str, payload: dict) -> None:
+        self.published.append((event_name, dict(payload)))
+
+    def close(self) -> None:
+        return None
 
 
 def _insert_place(app, *, slug="blue-bottle-message", name="Blue Bottle") -> int:

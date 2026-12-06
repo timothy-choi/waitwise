@@ -1,6 +1,5 @@
 """Server-rendered place directory, place pages, and wait-report form."""
 
-import uuid
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -8,6 +7,7 @@ from flask import Blueprint, abort, current_app, redirect, render_template, requ
 from sqlalchemy import select
 
 from waitwise.models import Place, WaitReport, db
+from waitwise.outbox import enqueue_wait_reported
 from waitwise.validation import parse_wait_minutes
 
 bp = Blueprint("web", __name__)
@@ -173,40 +173,9 @@ def save_crowd_report(place: Place, minutes: int, now: datetime) -> WaitReport:
         source="crowd",
     )
     db.session.add(report)
+    enqueue_wait_reported(place.id, now)
     db.session.commit()
-    _publish_wait_reported(place.id, now)
     return report
-
-
-def _publish_wait_reported(place_id: int, reported_at: datetime) -> None:
-    """Publish after the report commit. A broker failure leaves the report saved."""
-    from waitwise.publishing import EVENT_WAIT_REPORTED, publisher_for_request
-
-    publisher = publisher_for_request()
-    if publisher is None:
-        return
-    event_id = str(uuid.uuid4())
-    payload = {
-        "event_id": event_id,
-        "place_id": place_id,
-        "reported_at": _as_utc(reported_at).isoformat(),
-    }
-    try:
-        publisher.publish(EVENT_WAIT_REPORTED, payload)
-    except Exception:
-        print(
-            "FAIL publish wait.reported "
-            f"event_id={event_id} place_id={place_id} outcome=broker_unavailable"
-        )
-        return
-    finally:
-        close = getattr(publisher, "close", None)
-        if close is not None:
-            close()
-    print(
-        "published wait.reported "
-        f"event_id={event_id} place_id={place_id} reported_at={payload['reported_at']}"
-    )
 
 
 @bp.get("/")
