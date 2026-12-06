@@ -5,12 +5,12 @@ Run it as its own process:
     python -m waitwise.analyzer_consumer
 
 The command reads RABBITMQ_URL and DATABASE_URL. It recomputes only the place
-named by each place_inputs_refreshed event. A delivery is acknowledged after
-the forecast transaction commits. A malformed or unusable event is rejected
-without requeue. The first failed forecast write is requeued after a short
-pause. If that redelivery fails again, the consumer rejects it without
-requeue and logs outcome=retry_exhausted. A later collector refresh publishes
-a new event, and the hourly analyzer still recomputes the place.
+named by each place_inputs_refreshed or wait.reported event. A delivery is
+acknowledged after the forecast transaction commits. A malformed or unusable
+event is rejected without requeue. The first failed forecast write is
+requeued after a short pause. If that redelivery fails again, the consumer
+rejects it without requeue and logs outcome=retry_exhausted. A later collector
+refresh or the hourly analyzer still recomputes the place.
 """
 
 import os
@@ -26,7 +26,7 @@ from waitwise.publishing import (
     DEFAULT_QUEUE,
     UnusableEvent,
     open_connection,
-    parse_place_inputs_refreshed,
+    parse_forecast_event,
 )
 
 
@@ -114,17 +114,18 @@ def serve(
 
 def _decide(body: bytes, generated_at: datetime, *, redelivered: bool) -> str:
     try:
-        event = parse_place_inputs_refreshed(body)
+        event = parse_forecast_event(body)
     except UnusableEvent as exc:
         print(f"discarded delivery: {exc}")
         return "discard"
+    event_name = event["event"]
     event_id = event["event_id"]
     place_id = event["place_id"]
     try:
         outcome = recompute_place(place_id, generated_at)
     except UnknownPlace:
         print(
-            "discarded place_inputs_refreshed "
+            f"discarded {event_name} "
             f"event_id={event_id} place_id={place_id} outcome=unknown_place"
         )
         return "discard"
@@ -132,7 +133,7 @@ def _decide(body: bytes, generated_at: datetime, *, redelivered: bool) -> str:
         _rollback()
         if redelivered:
             print(
-                "discarded place_inputs_refreshed "
+                f"discarded {event_name} "
                 f"event_id={event_id} place_id={place_id} outcome=retry_exhausted"
             )
             return "discard"
@@ -141,12 +142,12 @@ def _decide(body: bytes, generated_at: datetime, *, redelivered: bool) -> str:
     except (ZoneInfoNotFoundError, ValueError, OSError):
         _rollback()
         print(
-            "discarded place_inputs_refreshed "
+            f"discarded {event_name} "
             f"event_id={event_id} place_id={place_id} outcome=unusable"
         )
         return "discard"
     print(
-        "consumed place_inputs_refreshed "
+        f"consumed {event_name} "
         f"event_id={event_id} place_id={place_id} outcome={outcome} "
         f"generated_at={generated_at.isoformat()}"
     )

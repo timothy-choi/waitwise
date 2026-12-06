@@ -108,7 +108,7 @@ The page distinguishes these outcomes:
 
 A new real venue shows an unavailable current estimate until a crowd report arrives in the last hour, and an unavailable recommendation until its opening hours are known and the analyzer has enough reports. Searching the same venue again keeps its place id and its reports. Demo observations stay on `/demo`.
 
-Browser geolocation is not part of this page.
+Use my location is a separate button. The browser asks for coordinates only after that click. The coordinates are posted to the server for one venue search and are not stored or placed in a URL. The page says that the lookup uses the visitor's location. Typed search and Try the demo stay available when location access is denied, the browser cannot provide a location, or the coordinates cannot be used. A location search discovers venues. It does not run the collector.
 
 ### Provider limits
 
@@ -424,21 +424,33 @@ The web dyno stays available while those commands run. Seed Harbor & Rye with sl
 
 ### Scheduled collector and analyzer
 
-Add Heroku Scheduler and create two separate jobs. Scheduler is not part of the web process.
+Check the jobs that are already attached before adding any. Scheduler is not part of the web process, and a page view does not run the collector.
 
 ```bash
-heroku addons:create scheduler:standard -a YOUR-APP-NAME
-heroku addons:open scheduler -a YOUR-APP-NAME
+heroku addons -a waitwise
+heroku addons:open scheduler -a waitwise
 ```
 
-Use these commands as two jobs. Each job is a separate one-off process, not part of the web dyno:
+`heroku addons` lists the scheduler add-on when it is already attached. Open the dashboard and read the job list before creating anything. Keep one daily collector job and one hourly analyzer job:
 
 ```text
 python -m waitwise.collector
 python -m waitwise.analyzer
 ```
 
-Schedule the collector daily and the analyzer hourly. Keep both jobs after the messaging worker is running. The collector publishes a place event when hours are saved. The worker recomputes that place. The hourly analyzer still refreshes every place, so a new crowd report or an expired window is handled between collector events. A saved demo recommendation disappears from the page after its arrival window starts, even though the row is still in PostgreSQL. Before grading, run the analyzer once by hand so the demo windows are in the future. Each one-shot run prints its usual status line and one JSON completion record. See Production monitoring for how to tell a failed run from a missed run.
+Each job is a separate one-off process. Add a command only when that command is missing. Do not add a second daily collector or a second hourly analyzer. The deployed worker, `python -m waitwise.analyzer_consumer`, already consumes `place_inputs_refreshed` and `wait.reported`. Do not add a scheduler job for those events.
+
+A location search, including Use my location, discovers venues and saves them. The daily collector refreshes venues that are already saved. The hourly analyzer recomputes every place, which recovers a forecast when a `wait.reported` publish does not reach the broker. A saved demo recommendation disappears from the page after its arrival window starts, even though the row is still in PostgreSQL. Before grading, run the analyzer once by hand so the demo windows are in the future. Each one-shot run prints its usual status line and one JSON completion record. See Production monitoring for how to tell a failed run from a missed run.
+
+Leave the Heroku config and the scheduler jobs unchanged while this change is still local. After the reviewed commit is deployed, confirm that Scheduler itself started a run. A `scheduler.` dyno in the log is that invocation. A `run.` dyno is a command an operator started with `heroku run`, so it does not show that the scheduled job fired. A page view does not print the collector or analyzer completion record.
+
+```bash
+heroku logs -n 1500 -a waitwise | grep 'scheduler\.'
+heroku logs -n 1500 -a waitwise | grep '"worker":"collector"'
+heroku logs -n 1500 -a waitwise | grep '"worker":"analyzer"'
+```
+
+The `scheduler.` line and the matching `"worker"` JSON line should be near the daily or hourly time configured in the dashboard. The collector line is the daily refresh of saved venues. The analyzer line is the hourly one-shot refresh.
 
 Get the app's Web URL from `heroku apps:info -a YOUR-APP-NAME`. Set `BASE_URL` to that URL with no trailing slash. Heroku CLI commands keep using `YOUR-APP-NAME`.
 
@@ -490,7 +502,9 @@ The consumer is a separate long-running process:
 python -m waitwise.analyzer_consumer
 ```
 
-It acknowledges a delivery only after the forecast transaction commits. `insufficient_history` is a successful save and is acknowledged. A malformed payload, an unexpected event, or an unknown place is discarded and is not requeued. The first failed forecast write is left unacknowledged and is requeued after a one-second pause. If that redelivered attempt fails again, the consumer rejects the delivery without requeue and logs `outcome=retry_exhausted` with the event id and place id. A later collector refresh publishes a new event for that place, and the hourly analyzer still recomputes it. Reprocessing the same place updates the existing forecast row.
+A committed crowd report publishes `wait.reported` on the same queue. The payload carries `event_id`, `place_id`, and `reported_at` in UTC. The HTML form and the JSON API both publish after the report row commits, and the response stays a redirect or status 201. An invalid report publishes nothing. When `RABBITMQ_URL` is unset, the report is saved and nothing is published. When the broker does not accept the event, the report stays saved, the request does not wait through the collector's longer retry, and the log is `FAIL publish wait.reported event_id=<event-id> place_id=<place-id> outcome=broker_unavailable` with no broker URL or password. The hourly analyzer still recomputes that place.
+
+It acknowledges a delivery only after the forecast transaction commits. `insufficient_history` is a successful save and is acknowledged. A malformed payload, an unexpected event, or an unknown place is discarded and is not requeued. The first failed forecast write is left unacknowledged and is requeued after a one-second pause. If that redelivered attempt fails again, the consumer rejects the delivery without requeue and logs `outcome=retry_exhausted` with the event id and place id. A later collector refresh publishes a new event for that place, and the hourly analyzer still recomputes it. Reprocessing the same place updates the existing forecast row. The same rules apply to `wait.reported`.
 
 The one-shot analyzer and the consumer can overlap. Each save compares `generated_at`. An older in-flight result leaves the newer row unchanged. Run the collector and the consumer locally with the same database the web app uses:
 
@@ -604,7 +618,7 @@ Places store an IANA time zone, optional opening hours, optional provider metada
 
 PostgreSQL is the shared store for the web process, the collector, and the analyzer, which run as separate processes. Reports have to outlive a Flask restart, and the same rows need timezone-aware timestamps and a real constraint on wait minutes. Alembic applies that schema to an empty database, and later revisions upgrade a database that already has reports, so local Docker and a later production database follow the same migrations instead of a one-off `create_all`. The analyzer writes the forecast before a request arrives, so the place page and the API read one saved recommendation instead of recalculating it. The unit tests exercise those rules without a database. On Heroku, the release command applies the same Alembic chain before the Gunicorn web process starts, and the collector and analyzer remain separate one-off commands. The production deploy job publishes the tested commit and waits for that release to succeed. Migrations stay on the Procfile release command.
 
-The API reuses the HTML search and the one-hour median. JSON reports require an actual integer, while the HTML form still accepts the same digits typed into a text field. The collector keeps fictional seed rows separate by writing only places with an OpenStreetMap provider id, and it refuses to replace a parsed opening-hours week with an unknown or unsupported value. When `RABBITMQ_URL` is set, a committed place refresh publishes `place_inputs_refreshed`. The analyzer consumer writes that place's forecast. The hourly analyzer remains the refresh for crowd reports and expired windows.
+The API reuses the HTML search and the one-hour median. JSON reports require an actual integer, while the HTML form still accepts the same digits typed into a text field. The collector keeps fictional seed rows separate by writing only places with an OpenStreetMap provider id, and it refuses to replace a parsed opening-hours week with an unknown or unsupported value. When `RABBITMQ_URL` is set, a committed place refresh publishes `place_inputs_refreshed`, and a committed crowd report publishes `wait.reported`. The analyzer consumer writes that place's forecast. The hourly analyzer remains the recovery when a report event is not published and the refresh for expired windows.
 
 ## Rubric evidence
 

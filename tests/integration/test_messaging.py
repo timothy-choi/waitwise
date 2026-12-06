@@ -407,6 +407,128 @@ def test_older_forecast_does_not_replace_a_newer_one(app):
         db.session.remove()
 
 
+def test_committed_reports_publish_wait_reported_and_refresh_the_forecast(
+    app, client, monkeypatch, capsys
+):
+    monkeypatch.setattr("waitwise.web._utcnow", lambda: NOW)
+    monkeypatch.setenv("RABBITMQ_QUEUE", TEST_QUEUE)
+    url = _broker_url()
+    _purge(url)
+    html_place = _insert_place(app, slug="html-report-place", name="HTML Report Cafe")
+    json_place = _insert_place(app, slug="json-report-place", name="JSON Report Cafe")
+    with app.app_context():
+        _add_crowd(html_place)
+        _add_crowd(json_place)
+        db.session.commit()
+        db.session.remove()
+
+    html = client.post(f"/places/{html_place}/reports", data={"wait_minutes": "12"})
+    api_response = client.post(
+        f"/api/v1/places/{json_place}/reports",
+        json={"wait_minutes": 18},
+    )
+
+    assert html.status_code == 302
+    assert api_response.status_code == 201
+    published = capsys.readouterr().out
+    assert f"published wait.reported event_id=" in published
+    assert f"place_id={html_place}" in published
+    assert f"place_id={json_place}" in published
+    assert _queue_depth(url) == 2
+
+    assert serve(
+        url=url,
+        queue=TEST_QUEUE,
+        now=NOW,
+        stop_after=2,
+        idle_seconds=2,
+        requeue_delay_seconds=0.05,
+    ) == 0
+    consumed = capsys.readouterr().out
+    assert f"consumed wait.reported" in consumed
+    assert f"place_id={html_place}" in consumed
+    assert f"place_id={json_place}" in consumed
+    assert f"generated_at={NOW.isoformat()}" in consumed
+    assert _queue_depth(url) == 0
+    with app.app_context():
+        for place_id in (html_place, json_place):
+            row = db.session.scalar(select(Forecast).where(Forecast.place_id == place_id))
+            assert row is not None
+            assert row.generated_at == NOW
+            assert recompute_place(place_id, OLDER) == "kept_newer"
+            kept = db.session.scalar(select(Forecast).where(Forecast.place_id == place_id))
+            assert kept.generated_at == NOW
+        assert db.session.scalar(
+            select(WaitReport).where(
+                WaitReport.place_id == html_place,
+                WaitReport.wait_minutes == 12,
+            )
+        ) is not None
+        assert db.session.scalar(
+            select(WaitReport).where(
+                WaitReport.place_id == json_place,
+                WaitReport.wait_minutes == 18,
+            )
+        ) is not None
+        db.session.remove()
+
+
+def test_invalid_reports_publish_nothing(app, client, monkeypatch):
+    monkeypatch.setenv("RABBITMQ_QUEUE", TEST_QUEUE)
+    url = _broker_url()
+    _purge(url)
+    place_id = _insert_place(app, slug="invalid-report-place", name="Invalid Report Cafe")
+    calls = []
+
+    def trap():
+        calls.append("publisher")
+        return _SecretFailingPublisher()
+
+    monkeypatch.setattr("waitwise.publishing.publisher_for_request", trap)
+    html = client.post(f"/places/{place_id}/reports", data={"wait_minutes": "nope"})
+    api_response = client.post(
+        f"/api/v1/places/{place_id}/reports",
+        json={"wait_minutes": True},
+    )
+
+    assert html.status_code == 400
+    assert api_response.status_code == 400
+    assert calls == []
+    assert _queue_depth(url) == 0
+    with app.app_context():
+        assert db.session.scalar(select(func.count()).select_from(WaitReport)) == 0
+        db.session.remove()
+
+
+def test_broker_failure_after_commit_keeps_the_report(app, client, monkeypatch, capsys):
+    monkeypatch.setattr("waitwise.web._utcnow", lambda: NOW)
+    html_place = _insert_place(app, slug="broker-down-place", name="Broker Down Cafe")
+    json_place = _insert_place(app, slug="broker-down-api", name="Broker Down API")
+    monkeypatch.setattr(
+        "waitwise.publishing.publisher_for_request",
+        lambda: _SecretFailingPublisher(),
+    )
+
+    html = client.post(f"/places/{html_place}/reports", data={"wait_minutes": "9"})
+    api_response = client.post(
+        f"/api/v1/places/{json_place}/reports",
+        json={"wait_minutes": 11},
+    )
+
+    assert html.status_code == 302
+    assert api_response.status_code == 201
+    output = capsys.readouterr().out
+    assert output.count("FAIL publish wait.reported") == 2
+    assert output.count("outcome=broker_unavailable") == 2
+    assert "super-secret-password" not in output
+    assert "amqp://" not in output
+    assert "broker.internal" not in output
+    with app.app_context():
+        saved = db.session.scalars(select(WaitReport.wait_minutes).order_by(WaitReport.wait_minutes)).all()
+        assert saved == [9, 11]
+        db.session.remove()
+
+
 class _SecretFailingPublisher:
     def publish(self, event_name: str, payload: dict) -> None:
         raise RuntimeError("amqp://waitwise:super-secret-password@broker.internal:5672/vhost")

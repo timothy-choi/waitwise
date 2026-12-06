@@ -7,6 +7,7 @@ demo rows are not updated. A provider failure returns a status the page can
 show, and does not remove saved places.
 """
 
+import math
 from dataclasses import dataclass
 
 from sqlalchemy import select
@@ -122,6 +123,36 @@ def search_area(session, *, location: str, choice_id: str, name_query: str, geoc
         ),
         geocoder,
     )
+
+
+def search_coordinates(session, *, latitude, longitude, venues, time_zones) -> AreaSearch:
+    """Discover venues around a visitor point without geocoding or storing that point."""
+    parsed = parse_visitor_coordinates(latitude, longitude)
+    if parsed is None:
+        return AreaSearch("invalid", "", None, "", [], [], "", 0)
+    latitude_value, longitude_value = parsed
+    try:
+        elements = list(venues.nearby(latitude_value, longitude_value))
+    except ProviderError:
+        return AreaSearch("unavailable", "", "your location", "", [], [], "", 0)
+    records = _records_from_elements(elements, time_zones)
+    saved_ids = _save_records(session, records)
+    places = _places_for_ids(session, saved_ids, "")
+    status = "results" if places else "empty"
+    return AreaSearch(status, "", "your location", "", [], places, "", len(saved_ids))
+
+
+def parse_visitor_coordinates(latitude, longitude):
+    """Return a finite latitude and longitude, or None when the input cannot be used."""
+    if isinstance(latitude, bool) or isinstance(longitude, bool):
+        return None
+    if not isinstance(latitude, (int, float)) or not isinstance(longitude, (int, float)):
+        return None
+    if not math.isfinite(latitude) or not math.isfinite(longitude):
+        return None
+    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+        return None
+    return float(latitude), float(longitude)
 
 
 def _credit(result: AreaSearch, geocoder) -> AreaSearch:
