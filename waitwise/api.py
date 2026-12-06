@@ -11,12 +11,18 @@ from waitwise.models import Place, WaitReport, db
 from waitwise.validation import parse_json_wait_minutes
 from waitwise.web import (
     _as_utc,
-    _utcnow,
     current_estimate,
     places_matching,
     recent_reports,
     save_crowd_report,
 )
+
+
+def _utcnow():
+    """Read the web clock at call time so tests can replace waitwise.web._utcnow."""
+    from waitwise.web import _utcnow as web_now
+
+    return web_now()
 
 api = Blueprint("api", __name__, url_prefix="/api/v1")
 

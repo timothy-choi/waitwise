@@ -1,7 +1,7 @@
-"""PostgreSQL tables for places, wait reports, weather, and forecasts."""
+"""PostgreSQL tables for places, wait reports, weather, forecasts, and the outbox."""
 
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import CheckConstraint, Index, UniqueConstraint
+from sqlalchemy import CheckConstraint, Index, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB
 
 db = SQLAlchemy()
@@ -173,3 +173,38 @@ class Forecast(db.Model):
     uses_demo_data = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
 
     place = db.relationship("Place", back_populates="forecast")
+
+
+class OutboxEvent(db.Model):
+    """One wait.reported event waiting for a broker confirm.
+
+    The report transaction inserts this row. The worker relay publishes it and
+    sets sent_at only after RabbitMQ confirms. event_id stays the same across
+    retries. next_attempt_at holds the next time the relay may try.
+    """
+
+    __tablename__ = "outbox_events"
+    __table_args__ = (
+        UniqueConstraint("event_id", name="uq_outbox_events_event_id"),
+        CheckConstraint(
+            "event_name = 'wait.reported'",
+            name="ck_outbox_events_event_name",
+        ),
+        CheckConstraint("attempts >= 0", name="ck_outbox_events_attempts"),
+        Index(
+            "ix_outbox_events_pending",
+            "next_attempt_at",
+            "id",
+            postgresql_where=text("sent_at IS NULL"),
+        ),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    event_id = db.Column(db.String(64), nullable=False)
+    event_name = db.Column(db.String(40), nullable=False)
+    place_id = db.Column(db.Integer, nullable=False)
+    reported_at = db.Column(db.DateTime(timezone=True), nullable=False)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False)
+    next_attempt_at = db.Column(db.DateTime(timezone=True), nullable=False)
+    sent_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    attempts = db.Column(db.Integer, nullable=False, default=0, server_default="0")

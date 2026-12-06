@@ -72,6 +72,9 @@ def test_homepage_waits_for_a_submitted_search_and_links_to_the_demo(client, dis
     assert page.status_code == 200
     body = page.get_data(as_text=True)
     assert "City, neighborhood, or postal code" in body
+    assert 'id="use-location"' in body
+    assert "Use my location" in body
+    assert "getCurrentPosition" not in body
     assert 'href="/demo"' in body
     assert "Try the demo" in body
     assert geocoder.calls == []
@@ -589,6 +592,97 @@ def test_location_search_without_a_provider_url_stays_usable(app, client, monkey
     finally:
         for key in ("geocoder", "venue_source", "time_zone_resolver"):
             app.extensions.pop(key, None)
+
+
+VISITOR_LATITUDE = 47.11
+VISITOR_LONGITUDE = 15.22
+VENUE_LATITUDE = 48.208
+VENUE_LONGITUDE = 16.373
+
+
+def test_coordinate_search_saves_the_venue_and_skips_geocoding(app, client, discovery):
+    geocoder, venues, zones = discovery
+    venues.venues = {
+        (VISITOR_LATITUDE, VISITOR_LONGITUDE): [
+            venue_element(8701, "Café am Platz", latitude=VENUE_LATITUDE, longitude=VENUE_LONGITUDE),
+        ],
+    }
+    zones.zones = {(VENUE_LATITUDE, VENUE_LONGITUDE): "Europe/Vienna"}
+
+    response = client.post(
+        "/nearby",
+        json={"latitude": VISITOR_LATITUDE, "longitude": VISITOR_LONGITUDE},
+    )
+
+    assert response.status_code == 200
+    assert response.request.path == "/nearby"
+    assert response.request.query_string == b""
+    body = response.get_data(as_text=True)
+    assert "Café am Platz" in body
+    assert "your location" in body
+    assert "The coordinates are not saved." in body
+    assert "47.11" not in body
+    assert "15.22" not in body
+    assert "Search by LocationIQ.com" not in body
+    assert geocoder.calls == []
+    assert venues.calls == [(VISITOR_LATITUDE, VISITOR_LONGITUDE)]
+    with app.app_context():
+        place = db.session.scalar(select(Place).where(Place.provider_id == "node/8701"))
+        assert place is not None
+        assert place.latitude == VENUE_LATITUDE
+        assert place.longitude == VENUE_LONGITUDE
+        assert (place.latitude, place.longitude) != (VISITOR_LATITUDE, VISITOR_LONGITUDE)
+        db.session.remove()
+
+
+def test_coordinate_search_distinguishes_an_empty_area_from_an_outage(client, discovery):
+    _geocoder, venues, _zones = discovery
+    venues.venues = {}
+    empty = client.post("/nearby", json={"latitude": VISITOR_LATITUDE, "longitude": VISITOR_LONGITUDE})
+    assert empty.status_code == 200
+    empty_body = empty.get_data(as_text=True)
+    assert "No nearby venues" in empty_body
+    assert "temporarily unavailable" not in empty_body
+
+    venues.error = ProviderError("Overpass", "every endpoint failed")
+    unavailable = client.post(
+        "/nearby",
+        json={"latitude": VISITOR_LATITUDE, "longitude": VISITOR_LONGITUDE},
+    )
+    assert unavailable.status_code == 503
+    unavailable_body = unavailable.get_data(as_text=True)
+    assert "temporarily unavailable" in unavailable_body
+    assert "No nearby venues" not in unavailable_body
+    assert "47.11" not in unavailable_body
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"latitude": 95, "longitude": 15.22},
+        {"latitude": True, "longitude": 15.22},
+        {"latitude": "47.11", "longitude": "15.22"},
+        {"latitude": None, "longitude": 15.22},
+        {},
+    ],
+)
+def test_invalid_coordinates_do_not_call_providers(client, discovery, payload):
+    geocoder, venues, _zones = discovery
+    response = client.post("/nearby", json=payload)
+    assert response.status_code == 400
+    body = response.get_data(as_text=True)
+    assert "Those coordinates cannot be used" in body
+    assert "47.11" not in body
+    assert geocoder.calls == []
+    assert venues.calls == []
+
+
+def test_nearby_rejects_a_body_that_is_not_json(client, discovery):
+    geocoder, venues, _zones = discovery
+    response = client.post("/nearby", data="latitude=47.11", content_type="text/plain")
+    assert response.status_code == 400
+    assert geocoder.calls == []
+    assert venues.calls == []
 
 
 def test_locationiq_results_show_the_attribution_link(client, discovery):

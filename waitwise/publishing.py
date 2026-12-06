@@ -19,6 +19,9 @@ logging.getLogger("pika").setLevel(logging.CRITICAL)
 
 DEFAULT_QUEUE = "waitwise.place_inputs_refreshed"
 EVENT_PLACE_INPUTS_REFRESHED = "place_inputs_refreshed"
+EVENT_WAIT_REPORTED = "wait.reported"
+REQUEST_SOCKET_TIMEOUT = 1
+REQUEST_CONNECTION_ATTEMPTS = 1
 
 
 class PublishError(RuntimeError):
@@ -37,9 +40,22 @@ class Publisher(Protocol):
 class RabbitMQPublisher:
     """Publish persistent messages to a durable queue and wait for confirms."""
 
-    def __init__(self, url: str, queue_name: str = DEFAULT_QUEUE):
+    def __init__(
+        self,
+        url: str,
+        queue_name: str = DEFAULT_QUEUE,
+        *,
+        socket_timeout: float = 10,
+        blocked_connection_timeout: float = 10,
+        connection_attempts: int = 3,
+        retry_delay: float = 0.5,
+    ):
         self._url = url
         self._queue = queue_name or DEFAULT_QUEUE
+        self._socket_timeout = socket_timeout
+        self._blocked_connection_timeout = blocked_connection_timeout
+        self._connection_attempts = connection_attempts
+        self._retry_delay = retry_delay
         self._connection = None
         self._channel = None
 
@@ -80,7 +96,13 @@ class RabbitMQPublisher:
         if self._channel is not None and self._channel.is_open:
             return self._channel
         self.close()
-        self._connection = open_connection(self._url)
+        self._connection = open_connection(
+            self._url,
+            socket_timeout=self._socket_timeout,
+            blocked_connection_timeout=self._blocked_connection_timeout,
+            connection_attempts=self._connection_attempts,
+            retry_delay=self._retry_delay,
+        )
         self._channel = self._connection.channel()
         self._channel.queue_declare(queue=self._queue, durable=True)
         self._channel.confirm_delivery()
@@ -95,6 +117,27 @@ def publisher_from_environment(environ: dict[str, str] | None = None) -> RabbitM
         return None
     queue_name = source.get("RABBITMQ_QUEUE", "").strip() or DEFAULT_QUEUE
     return RabbitMQPublisher(url, queue_name)
+
+
+def publisher_for_request(environ: dict[str, str] | None = None) -> RabbitMQPublisher | None:
+    """Return a publisher that fails fast when the broker does not answer.
+
+    A visitor has already received a saved report. One short attempt keeps
+    that response from waiting through the collector's longer retry.
+    """
+    source = os.environ if environ is None else environ
+    url = source.get("RABBITMQ_URL", "").strip()
+    if not url:
+        return None
+    queue_name = source.get("RABBITMQ_QUEUE", "").strip() or DEFAULT_QUEUE
+    return RabbitMQPublisher(
+        url,
+        queue_name,
+        socket_timeout=REQUEST_SOCKET_TIMEOUT,
+        blocked_connection_timeout=REQUEST_SOCKET_TIMEOUT,
+        connection_attempts=REQUEST_CONNECTION_ATTEMPTS,
+        retry_delay=0,
+    )
 
 
 def parse_place_inputs_refreshed(body: bytes) -> dict:
@@ -130,21 +173,87 @@ def parse_place_inputs_refreshed(body: bytes) -> dict:
     }
 
 
-def open_connection(url: str):
+def parse_wait_reported(body: bytes) -> dict:
+    """Return a usable wait.reported event, or raise UnusableEvent."""
+    payload = _object_payload(body)
+    if payload.get("event") != EVENT_WAIT_REPORTED:
+        raise UnusableEvent("unexpected event")
+    event_id = _event_id(payload)
+    place_id = _place_id(payload)
+    reported_at = _timestamp(payload.get("reported_at"), "reported_at")
+    return {
+        "event": EVENT_WAIT_REPORTED,
+        "event_id": event_id,
+        "place_id": place_id,
+        "reported_at": reported_at,
+    }
+
+
+def parse_forecast_event(body: bytes) -> dict:
+    """Return a place refresh or a wait report that should recompute a forecast."""
+    payload = _object_payload(body)
+    event = payload.get("event")
+    if event == EVENT_PLACE_INPUTS_REFRESHED:
+        return parse_place_inputs_refreshed(body)
+    if event == EVENT_WAIT_REPORTED:
+        return parse_wait_reported(body)
+    raise UnusableEvent("unexpected event")
+
+
+def _object_payload(body: bytes) -> dict:
+    try:
+        payload = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise UnusableEvent("malformed JSON") from exc
+    if not isinstance(payload, dict):
+        raise UnusableEvent("payload is not an object")
+    return payload
+
+
+def _event_id(payload: dict) -> str:
+    event_id = payload.get("event_id")
+    if not isinstance(event_id, str) or not event_id.strip():
+        raise UnusableEvent("event_id is missing")
+    return event_id
+
+
+def _place_id(payload: dict) -> int:
+    place_id = payload.get("place_id")
+    if type(place_id) is not int or place_id < 1:
+        raise UnusableEvent("place_id is missing")
+    return place_id
+
+
+def _timestamp(value, field: str) -> str:
+    if not isinstance(value, str):
+        raise UnusableEvent(f"{field} is missing")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise UnusableEvent(f"{field} is not a timestamp") from exc
+    if parsed.tzinfo is None:
+        raise UnusableEvent(f"{field} is not timezone-aware")
+    return parsed.astimezone(timezone.utc).isoformat()
+
+
+def open_connection(
+    url: str,
+    *,
+    socket_timeout: float = 10,
+    blocked_connection_timeout: float = 10,
+    connection_attempts: int = 3,
+    retry_delay: float = 0.5,
+):
     """Open one AMQP connection. The broker URL is not logged."""
     warnings.filterwarnings(
         "ignore",
         message=r"BlockingConnection is deprecated",
         category=DeprecationWarning,
     )
-    return pika.BlockingConnection(_connection_parameters(url))
-
-
-def _connection_parameters(url: str) -> pika.URLParameters:
     params = pika.URLParameters(url)
-    params.socket_timeout = 10
-    params.blocked_connection_timeout = 10
-    params.connection_attempts = 3
-    params.retry_delay = 0.5
+    params.socket_timeout = socket_timeout
+    params.blocked_connection_timeout = blocked_connection_timeout
+    params.connection_attempts = connection_attempts
+    params.retry_delay = retry_delay
     params.heartbeat = 60
-    return params
+    return pika.BlockingConnection(params)

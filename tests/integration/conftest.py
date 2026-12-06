@@ -51,7 +51,7 @@ def clean_database(app):
     with app.app_context():
         db.session.execute(
             text(
-                "TRUNCATE TABLE forecasts, weather_observations, wait_reports, places "
+                "TRUNCATE TABLE forecasts, weather_observations, wait_reports, outbox_events, places "
                 "RESTART IDENTITY"
             )
         )

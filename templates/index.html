@@ -10,6 +10,12 @@
     </div>
   </form>
   <p class="help">Search runs when you submit. Coverage follows the map data, for any country the providers know.</p>
+  <p>
+    <button type="button" id="use-location">Use my location</button>
+  </p>
+  <p class="help" id="location-help">Use my location sends this browser's coordinates only after you click. The lookup uses your location for that search and does not save the coordinates.</p>
+  <p id="nearby-status" class="help" role="status"></p>
+  <div id="nearby-results"></div>
   <p class="nav-link"><a href="{{ url_for('web.demo') }}">Try the demo</a> to browse fictional seed places.</p>
 
   {% if result.status == 'unconfigured' %}
@@ -71,4 +77,5 @@
     </form>
   {% endif %}
 </section>
+<script src="{{ url_for('static', filename='nearby.js') }}"></script>
 {% endblock %}
