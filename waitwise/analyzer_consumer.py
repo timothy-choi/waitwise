@@ -5,15 +5,20 @@ Run it as its own process:
     python -m waitwise.analyzer_consumer
 
 The command reads RABBITMQ_URL and DATABASE_URL. It recomputes only the place
-named by each place_inputs_refreshed event. A delivery is acknowledged after
-the forecast transaction commits. A malformed or unusable event is rejected
-without requeue. The first failed forecast write is requeued after a short
-pause. If that redelivery fails again, the consumer rejects it without
-requeue and logs outcome=retry_exhausted. A later collector refresh publishes
-a new event, and the hourly analyzer still recomputes the place.
+named by each place_inputs_refreshed or wait.reported event. A delivery is
+acknowledged after the forecast transaction commits. A malformed or unusable
+event is rejected without requeue. The first failed forecast write is
+requeued after a short pause. If that redelivery fails again, the consumer
+rejects it without requeue and logs outcome=retry_exhausted. A later collector
+refresh or the hourly analyzer still recomputes the place.
+
+The same process relays the PostgreSQL outbox. One daemon thread publishes
+pending wait.reported rows with the existing publisher. The main thread
+consumes. The web request does not publish and does not start a thread.
 """
 
 import os
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -26,7 +31,7 @@ from waitwise.publishing import (
     DEFAULT_QUEUE,
     UnusableEvent,
     open_connection,
-    parse_place_inputs_refreshed,
+    parse_forecast_event,
 )
 
 
@@ -34,7 +39,31 @@ def main() -> int:
     if not os.environ.get("RABBITMQ_URL", "").strip():
         print("FAIL setup: RABBITMQ_URL is not set")
         return 1
-    return serve()
+    from waitwise import create_app
+
+    try:
+        app = create_app()
+    except RuntimeError as exc:
+        print(f"FAIL setup: {exc}")
+        return 1
+    stop = threading.Event()
+    relay = threading.Thread(
+        target=_relay,
+        args=(app, stop),
+        name="waitwise-outbox-relay",
+        daemon=True,
+    )
+    relay.start()
+    try:
+        return serve(app=app)
+    finally:
+        stop.set()
+
+
+def _relay(app, stop: threading.Event) -> None:
+    from waitwise.outbox import run_outbox_relay
+
+    run_outbox_relay(app, stop)
 
 
 def serve(
@@ -45,6 +74,7 @@ def serve(
     stop_after: int | None = None,
     idle_seconds: float = 30.0,
     requeue_delay_seconds: float = 1.0,
+    app=None,
 ) -> int:
     """Consume place refresh events until the process is stopped.
 
@@ -63,13 +93,14 @@ def serve(
         print("FAIL setup: RABBITMQ_QUEUE is empty")
         return 1
 
-    from waitwise import create_app
+    if app is None:
+        from waitwise import create_app
 
-    try:
-        app = create_app()
-    except RuntimeError as exc:
-        print(f"FAIL setup: {exc}")
-        return 1
+        try:
+            app = create_app()
+        except RuntimeError as exc:
+            print(f"FAIL setup: {exc}")
+            return 1
 
     connection = None
     channel = None
@@ -114,17 +145,18 @@ def serve(
 
 def _decide(body: bytes, generated_at: datetime, *, redelivered: bool) -> str:
     try:
-        event = parse_place_inputs_refreshed(body)
+        event = parse_forecast_event(body)
     except UnusableEvent as exc:
         print(f"discarded delivery: {exc}")
         return "discard"
+    event_name = event["event"]
     event_id = event["event_id"]
     place_id = event["place_id"]
     try:
         outcome = recompute_place(place_id, generated_at)
     except UnknownPlace:
         print(
-            "discarded place_inputs_refreshed "
+            f"discarded {event_name} "
             f"event_id={event_id} place_id={place_id} outcome=unknown_place"
         )
         return "discard"
@@ -132,7 +164,7 @@ def _decide(body: bytes, generated_at: datetime, *, redelivered: bool) -> str:
         _rollback()
         if redelivered:
             print(
-                "discarded place_inputs_refreshed "
+                f"discarded {event_name} "
                 f"event_id={event_id} place_id={place_id} outcome=retry_exhausted"
             )
             return "discard"
@@ -141,12 +173,12 @@ def _decide(body: bytes, generated_at: datetime, *, redelivered: bool) -> str:
     except (ZoneInfoNotFoundError, ValueError, OSError):
         _rollback()
         print(
-            "discarded place_inputs_refreshed "
+            f"discarded {event_name} "
             f"event_id={event_id} place_id={place_id} outcome=unusable"
         )
         return "discard"
     print(
-        "consumed place_inputs_refreshed "
+        f"consumed {event_name} "
         f"event_id={event_id} place_id={place_id} outcome={outcome} "
         f"generated_at={generated_at.isoformat()}"
     )

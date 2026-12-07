@@ -1,0 +1,24 @@
+<section class="nearby-results" data-nearby-status="{{ result.status }}">
+  {% if result.status == 'invalid' %}
+    <h2>Location not usable</h2>
+    <p class="empty" role="status">Those coordinates cannot be used. Enter a city, neighborhood, or postal code instead.</p>
+  {% elif result.status == 'unavailable' %}
+    <h2>Venue search temporarily unavailable</h2>
+    <p class="empty" role="status">Venue search is temporarily unavailable. This lookup uses your location. Saved places can still be opened, and you can search by city, neighborhood, or postal code.</p>
+  {% elif result.status == 'empty' %}
+    <h2>Venues near your location</h2>
+    <p class="empty" role="status">No nearby venues. This lookup uses your location, and the coordinates are not saved.</p>
+  {% elif result.status == 'results' %}
+    <h2>Venues near your location</h2>
+    <p class="help">This lookup uses your location for this search only. The coordinates are not saved.</p>
+    <p class="result-count">{{ result.places|length }} venue{{ '' if result.places|length == 1 else 's' }}</p>
+    <ul class="place-list">
+      {% for place in result.places %}
+        <li>
+          <a href="{{ url_for('web.place_detail', place_id=place.id) }}">{{ place.name }}</a>
+          <span class="category">{{ place.category }}</span>
+        </li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+</section>

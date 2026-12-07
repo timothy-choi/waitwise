@@ -7,6 +7,7 @@ from flask import Blueprint, abort, current_app, redirect, render_template, requ
 from sqlalchemy import select
 
 from waitwise.models import Place, WaitReport, db
+from waitwise.outbox import enqueue_wait_reported
 from waitwise.validation import parse_wait_minutes
 
 bp = Blueprint("web", __name__)
@@ -172,6 +173,7 @@ def save_crowd_report(place: Place, minutes: int, now: datetime) -> WaitReport:
         source="crowd",
     )
     db.session.add(report)
+    enqueue_wait_reported(place.id, now)
     db.session.commit()
     return report
 
@@ -191,6 +193,31 @@ def index():
         time_zones=zones,
     )
     return render_template("index.html", result=result)
+
+
+@bp.post("/nearby")
+def nearby():
+    """Find venues around coordinates posted by the browser. Nothing is stored for the visitor."""
+    from waitwise.discovery import search_coordinates, services_for
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        payload = {}
+
+    _geocoder, venues, zones = services_for(current_app)
+    result = search_coordinates(
+        db.session,
+        latitude=payload.get("latitude"),
+        longitude=payload.get("longitude"),
+        venues=venues,
+        time_zones=zones,
+    )
+    status = 200
+    if result.status == "invalid":
+        status = 400
+    elif result.status == "unavailable":
+        status = 503
+    return render_template("nearby_results.html", result=result), status
 
 
 @bp.get("/demo")
