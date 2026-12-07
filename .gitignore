@@ -12,3 +12,5 @@ __pycache__/
 htmlcov/
 # Alloy runtime data, including its local write-ahead log.
 /data-alloy/
+# Personal notes. Not part of the repo.
+/RUBRIC.local.md
